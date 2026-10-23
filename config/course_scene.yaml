@@ -1,0 +1,25 @@
+# Proportional reconstruction from the supplied course diagram.
+# Metric scale anchored to START corridor: 0.710 m = 2 x 0.355 m base+bumper diameter.
+scene:
+  source_image_px: [498, 354]
+  pixel_scale_m_per_px: 0.025357368
+  interior_width_m: 9.407583
+  interior_height_m: 6.998634
+  wall_thickness_m: 0.177502
+  obstacle_height_m: 0.662  # current world lidar housing top=0.5113 m, margin=0.1507 m
+  floor_thickness_m: 0.04
+  start_corridor_clear_width_m: 0.710
+  start_pose:
+    x_m: -1.901803
+    y_m: 3.055563
+    z_m: 0.0178  # floor top 0.020 m - caster local minimum 0.0022 m
+    yaw_rad: 3.141593  # Start arrow points left in the supplied map.
+  park:
+    geometry: U-shaped walls around empty floor; gray left block retained as solid geometry
+    north_wall_center_m: [-2.358235, 2.611809]
+    south_wall_center_m: [-2.358235, 0.557862]
+    west_wall_center_m: [-3.727533, 1.584835]
+    gray_block_center_m: [-3.220386, 1.584835]
+  other_obstacles:
+    - lower_left_block
+    - center_right_block

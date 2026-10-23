@@ -1,0 +1,54 @@
+<?xml version="1.0"?>
+<sdf version="1.7">
+  <world name="tony_course">
+    <physics name="default_physics" type="ode"><max_step_size>0.001</max_step_size><real_time_factor>1.0</real_time_factor></physics>
+    <gravity>0 0 -9.81</gravity>
+    <scene><ambient>0.65 0.65 0.65 1</ambient><background>0.82 0.86 0.90 1</background><shadows>true</shadows></scene>
+    <include><uri>model://sun</uri></include>
+    <model name="course_floor"><static>true</static><link name="link">
+      <collision name="collision"><geometry><box><size>9.762587 7.353637 0.04</size></box></geometry><surface><friction><ode><mu>0.8</mu><mu2>0.8</mu2></ode></friction></surface></collision>
+      <visual name="visual"><geometry><box><size>9.762587 7.353637 0.04</size></box></geometry><material><ambient>0.78 0.78 0.74 1</ambient><diffuse>0.78 0.78 0.74 1</diffuse></material></visual>
+    </link></model>
+    <!-- Wall tops are 0.15 m above the URDF lidar plane (~0.512 m). -->
+    <model name="north_wall"><static>true</static><pose>-0.012679 3.499317 0.331000 0 0 0</pose><link name="link">
+      <collision name="collision"><geometry><box><size>9.407583 0.177502 0.662000</size></box></geometry></collision>
+      <visual name="visual"><geometry><box><size>9.407583 0.177502 0.662000</size></box></geometry><material><ambient>0.12 0.12 0.12 1</ambient><diffuse>0.12 0.12 0.12 1</diffuse></material></visual>
+    </link></model>
+    <model name="south_wall"><static>true</static><pose>-0.012679 -3.499317 0.331000 0 0 0</pose><link name="link">
+      <collision name="collision"><geometry><box><size>9.407583 0.177502 0.662000</size></box></geometry></collision>
+      <visual name="visual"><geometry><box><size>9.407583 0.177502 0.662000</size></box></geometry><material><ambient>0.12 0.12 0.12 1</ambient><diffuse>0.12 0.12 0.12 1</diffuse></material></visual>
+    </link></model>
+    <model name="west_wall"><static>true</static><pose>-4.716470 0.000000 0.331000 0 0 0</pose><link name="link">
+      <collision name="collision"><geometry><box><size>0.177502 6.998634 0.662000</size></box></geometry></collision>
+      <visual name="visual"><geometry><box><size>0.177502 6.998634 0.662000</size></box></geometry><material><ambient>0.12 0.12 0.12 1</ambient><diffuse>0.12 0.12 0.12 1</diffuse></material></visual>
+    </link></model>
+    <model name="east_wall"><static>true</static><pose>4.691113 0.000000 0.331000 0 0 0</pose><link name="link">
+      <collision name="collision"><geometry><box><size>0.177502 6.998634 0.662000</size></box></geometry></collision>
+      <visual name="visual"><geometry><box><size>0.177502 6.998634 0.662000</size></box></geometry><material><ambient>0.12 0.12 0.12 1</ambient><diffuse>0.12 0.12 0.12 1</diffuse></material></visual>
+    </link></model>
+    <model name="park_north_wall"><static>true</static><pose>-2.358235 2.611809 0.331000 0 0 0</pose><link name="link">
+      <collision name="collision"><geometry><box><size>2.738596 0.177502 0.662000</size></box></geometry></collision>
+      <visual name="visual"><geometry><box><size>2.738596 0.177502 0.662000</size></box></geometry><material><ambient>0.12 0.12 0.12 1</ambient><diffuse>0.12 0.12 0.12 1</diffuse></material></visual>
+    </link></model>
+    <model name="park_south_wall"><static>true</static><pose>-2.358235 0.557862 0.331000 0 0 0</pose><link name="link">
+      <collision name="collision"><geometry><box><size>2.738596 0.177502 0.662000</size></box></geometry></collision>
+      <visual name="visual"><geometry><box><size>2.738596 0.177502 0.662000</size></box></geometry><material><ambient>0.12 0.12 0.12 1</ambient><diffuse>0.12 0.12 0.12 1</diffuse></material></visual>
+    </link></model>
+    <model name="park_west_wall"><static>true</static><pose>-3.727533 1.584835 0.331000 0 0 0</pose><link name="link">
+      <collision name="collision"><geometry><box><size>0.177502 2.053947 0.662000</size></box></geometry></collision>
+      <visual name="visual"><geometry><box><size>0.177502 2.053947 0.662000</size></box></geometry><material><ambient>0.12 0.12 0.12 1</ambient><diffuse>0.12 0.12 0.12 1</diffuse></material></visual>
+    </link></model>
+    <model name="park_gray_block"><static>true</static><pose>-3.220386 1.584835 0.331000 0 0 0</pose><link name="link">
+      <collision name="collision"><geometry><box><size>0.608577 1.876445 0.662000</size></box></geometry></collision>
+      <visual name="visual"><geometry><box><size>0.608577 1.876445 0.662000</size></box></geometry><material><ambient>0.55 0.55 0.55 1</ambient><diffuse>0.55 0.55 0.55 1</diffuse></material></visual>
+    </link></model>
+    <model name="lower_left_block"><static>true</static><pose>-2.370914 -1.597514 0.331000 0 0 0</pose><link name="link">
+      <collision name="collision"><geometry><box><size>2.713238 2.079304 0.662000</size></box></geometry></collision>
+      <visual name="visual"><geometry><box><size>2.713238 2.079304 0.662000</size></box></geometry><material><ambient>0.55 0.55 0.55 1</ambient><diffuse>0.55 0.55 0.55 1</diffuse></material></visual>
+    </link></model>
+    <model name="center_right_block"><static>true</static><pose>2.041268 -0.076072 0.331000 0 0 0</pose><link name="link">
+      <collision name="collision"><geometry><box><size>2.662524 2.079304 0.662000</size></box></geometry></collision>
+      <visual name="visual"><geometry><box><size>2.662524 2.079304 0.662000</size></box></geometry><material><ambient>0.55 0.55 0.55 1</ambient><diffuse>0.55 0.55 0.55 1</diffuse></material></visual>
+    </link></model>
+  </world>
+</sdf>

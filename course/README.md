@@ -23,3 +23,8 @@ The keepout mask is a route/task constraint, not an occupancy map and not a repl
 `nav2_params.yaml` is copied from `robot124/isaac_course_adaptive/framework/nav2_params.yaml`.
 SHA-256 hashes and source paths are recorded in `course_manifest.json`.
 These are reference snapshots; copying them here does not make this package a standalone Nav2 launch/runtime package.
+
+
+## Gazebo scene reconstruction
+
+The separate `gazebo/course_world.sdf` is an initial visual/physical reconstruction from the supplied course diagram. It omits the traffic signal, STOP sign, PICK/PLACE props, and boxes. The Park pink area is open floor enclosed by a U-shaped set of black walls; the adjacent gray block is modeled as solid. Its metric scale is anchored to the 0.710 m clear gap between the north boundary inner face and Park north wall outer face (twice the measured base-plus-bumper diameter); remaining dimensions are proportional estimates from the image. The robot starts centered in this corridor and faces left to match the map arrow. Internal obstacle and perimeter wall heights are 0.662 m, about 0.1507 m above the lidar housing top at the current START placement. No measured course dimensions were available.
