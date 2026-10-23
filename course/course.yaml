@@ -1,0 +1,44 @@
+schema_version: 2
+mission_id: ee211_full_course_v1
+task_order:
+- START
+- STOP
+- PICK
+- TRAFFIC
+- PLACE
+- PARK
+- START
+# STOP以前缘到牌面距离计；不是底盘中心距离。
+stop_gap_m: 0.3
+stop_acceptance_tolerance_m: 0.02
+stop_control_tolerance_m: 0.01
+stop_distance_reference: front_envelope
+stop_hold_sim_s: 3.0
+traffic_hold_sim_s: 4.0
+park_hold_sim_s: 5.0
+# 用户指定绿灯保持约5秒后撤走；场景生成与行为规则分开消费。
+traffic_green_visible_sim_s: 5.0
+# 沿用现有仿真内部验收值；没有外部课程条款/实机精度证明。
+return_estimated_tolerance_m: 0.08
+return_physical_audit_tolerance_m: 0.10
+source: Course task sequence and explicit user STOP distance; no metric fixture goals
+route_observation_contract:
+  freshness_sim_s: 0.75
+  future_slop_sim_s: 0.02
+  range_endpoint_exclusion_m: 0.03
+  sector_half_angle_rad: 0.12
+  minimum_sector_rays: 5
+  fit_range_fraction: 0.7
+  fit_minimum_reach_m: 1.8
+  fit_radius_multiple: 4.0
+  fit_behind_m: 0.25
+  wall_bin_m: 0.04
+  wall_bin_support_m: 0.025
+  minimum_wall_rays: 6
+  minimum_wall_span_m: 0.45
+  wall_span_radius_multiple: 1.5
+  maximum_wall_residual_m: 0.012
+  corner_frames: 3
+  corner_span_sim_s: 0.19
+  basis: 'New observed-corridor quality contract: synthetic 1mm planar lidar noise,
+    original freshness. Engineering fit choices, not true-robot calibration.'

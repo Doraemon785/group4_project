@@ -1,0 +1,79 @@
+<robot name="robot124_whole_collision">
+  <group name="arm">
+    <chain base_link="px100/base_link" tip_link="px100/ee_gripper_link" />
+  </group>
+  <group name="hand">
+    <joint name="left_finger" />
+    <joint name="right_finger" />
+  </group>
+  <end_effector name="gripper" parent_link="px100/ee_gripper_link" group="hand" parent_group="arm" />
+  <virtual_joint name="observed_base" type="planar" parent_frame="odom" child_link="base_link" />
+  <disable_collisions link1="px100/left_finger_link" link2="px100/gripper_bar_link" reason="left sliding guide; vendor Adjacent" />
+  <disable_collisions link1="px100/right_finger_link" link2="px100/gripper_bar_link" reason="right sliding guide; vendor Adjacent" />
+  <disable_collisions link1="base_link" link2="bumper" reason="same fixed assembly" />
+  <disable_collisions link1="base_link" link2="left_wheel" reason="wheel bearing / original chassis mount" />
+  <disable_collisions link1="base_link" link2="right_wheel" reason="wheel bearing / original chassis mount" />
+  <disable_collisions link1="base_link" link2="front_caster_link" reason="same fixed assembly" />
+  <disable_collisions link1="base_link" link2="px100/base_link" reason="same fixed assembly" />
+  <disable_collisions link1="base_link" link2="top_fix_link" reason="same fixed assembly" />
+  <disable_collisions link1="base_link" link2="pan_tilt_base_link" reason="same fixed assembly" />
+  <disable_collisions link1="base_link" link2="pan_tilt_yaw_link" reason="same fixed assembly" />
+  <disable_collisions link1="base_link" link2="pan_tilt_pitch_link" reason="same fixed assembly" />
+  <disable_collisions link1="base_link" link2="camera_link" reason="same fixed assembly" />
+  <disable_collisions link1="base_link" link2="imu_extra_link" reason="same fixed assembly" />
+  <disable_collisions link1="base_link" link2="laser_link" reason="same fixed assembly" />
+  <disable_collisions link1="bumper" link2="left_wheel" reason="wheel inside fixed closed chassis/bumper envelope; mounting overlap" />
+  <disable_collisions link1="bumper" link2="right_wheel" reason="wheel inside fixed closed chassis/bumper envelope; mounting overlap" />
+  <disable_collisions link1="bumper" link2="front_caster_link" reason="same fixed assembly" />
+  <disable_collisions link1="bumper" link2="px100/base_link" reason="same fixed assembly" />
+  <disable_collisions link1="bumper" link2="top_fix_link" reason="same fixed assembly" />
+  <disable_collisions link1="bumper" link2="pan_tilt_base_link" reason="same fixed assembly" />
+  <disable_collisions link1="bumper" link2="pan_tilt_yaw_link" reason="same fixed assembly" />
+  <disable_collisions link1="bumper" link2="pan_tilt_pitch_link" reason="same fixed assembly" />
+  <disable_collisions link1="bumper" link2="camera_link" reason="same fixed assembly" />
+  <disable_collisions link1="bumper" link2="imu_extra_link" reason="same fixed assembly" />
+  <disable_collisions link1="bumper" link2="laser_link" reason="same fixed assembly" />
+  <disable_collisions link1="front_caster_link" link2="px100/base_link" reason="same fixed assembly" />
+  <disable_collisions link1="front_caster_link" link2="top_fix_link" reason="same fixed assembly" />
+  <disable_collisions link1="front_caster_link" link2="pan_tilt_base_link" reason="same fixed assembly" />
+  <disable_collisions link1="front_caster_link" link2="pan_tilt_yaw_link" reason="same fixed assembly" />
+  <disable_collisions link1="front_caster_link" link2="pan_tilt_pitch_link" reason="same fixed assembly" />
+  <disable_collisions link1="front_caster_link" link2="camera_link" reason="same fixed assembly" />
+  <disable_collisions link1="front_caster_link" link2="imu_extra_link" reason="same fixed assembly" />
+  <disable_collisions link1="front_caster_link" link2="laser_link" reason="same fixed assembly" />
+  <disable_collisions link1="px100/base_link" link2="px100/shoulder_link" reason="waist bearing; vendor Adjacent" />
+  <disable_collisions link1="px100/base_link" link2="top_fix_link" reason="same fixed assembly" />
+  <disable_collisions link1="px100/base_link" link2="pan_tilt_base_link" reason="same fixed assembly" />
+  <disable_collisions link1="px100/base_link" link2="pan_tilt_yaw_link" reason="same fixed assembly" />
+  <disable_collisions link1="px100/base_link" link2="pan_tilt_pitch_link" reason="same fixed assembly" />
+  <disable_collisions link1="px100/base_link" link2="camera_link" reason="same fixed assembly" />
+  <disable_collisions link1="px100/base_link" link2="imu_extra_link" reason="same fixed assembly" />
+  <disable_collisions link1="px100/base_link" link2="laser_link" reason="same fixed assembly" />
+  <disable_collisions link1="px100/shoulder_link" link2="px100/upper_arm_link" reason="shoulder bearing; vendor Adjacent" />
+  <disable_collisions link1="px100/upper_arm_link" link2="px100/forearm_link" reason="elbow bearing; vendor Adjacent" />
+  <disable_collisions link1="px100/forearm_link" link2="px100/gripper_link" reason="wrist bearing; vendor Adjacent" />
+  <disable_collisions link1="px100/gripper_link" link2="px100/gripper_prop_link" reason="same fixed assembly" />
+  <disable_collisions link1="px100/gripper_link" link2="px100/gripper_bar_link" reason="same fixed assembly" />
+  <disable_collisions link1="px100/gripper_prop_link" link2="px100/gripper_bar_link" reason="same fixed assembly" />
+  <disable_collisions link1="top_fix_link" link2="pan_tilt_base_link" reason="same fixed assembly" />
+  <disable_collisions link1="top_fix_link" link2="pan_tilt_yaw_link" reason="same fixed assembly" />
+  <disable_collisions link1="top_fix_link" link2="pan_tilt_pitch_link" reason="same fixed assembly" />
+  <disable_collisions link1="top_fix_link" link2="camera_link" reason="same fixed assembly" />
+  <disable_collisions link1="top_fix_link" link2="imu_extra_link" reason="same fixed assembly" />
+  <disable_collisions link1="top_fix_link" link2="laser_link" reason="same fixed assembly" />
+  <disable_collisions link1="pan_tilt_base_link" link2="pan_tilt_yaw_link" reason="same fixed assembly" />
+  <disable_collisions link1="pan_tilt_base_link" link2="pan_tilt_pitch_link" reason="same fixed assembly" />
+  <disable_collisions link1="pan_tilt_base_link" link2="camera_link" reason="same fixed assembly" />
+  <disable_collisions link1="pan_tilt_base_link" link2="imu_extra_link" reason="same fixed assembly" />
+  <disable_collisions link1="pan_tilt_base_link" link2="laser_link" reason="same fixed assembly" />
+  <disable_collisions link1="pan_tilt_yaw_link" link2="pan_tilt_pitch_link" reason="same fixed assembly" />
+  <disable_collisions link1="pan_tilt_yaw_link" link2="camera_link" reason="same fixed assembly" />
+  <disable_collisions link1="pan_tilt_yaw_link" link2="imu_extra_link" reason="same fixed assembly" />
+  <disable_collisions link1="pan_tilt_yaw_link" link2="laser_link" reason="same fixed assembly" />
+  <disable_collisions link1="pan_tilt_pitch_link" link2="camera_link" reason="same fixed assembly" />
+  <disable_collisions link1="pan_tilt_pitch_link" link2="imu_extra_link" reason="same fixed assembly" />
+  <disable_collisions link1="pan_tilt_pitch_link" link2="laser_link" reason="same fixed assembly" />
+  <disable_collisions link1="camera_link" link2="imu_extra_link" reason="same fixed assembly" />
+  <disable_collisions link1="camera_link" link2="laser_link" reason="same fixed assembly" />
+  <disable_collisions link1="imu_extra_link" link2="laser_link" reason="same fixed assembly" />
+</robot>

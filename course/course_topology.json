@@ -1,0 +1,86 @@
+{
+  "initial_heading_guaranteed": true,
+  "initial_heading_source": "User external placement guarantee: robot points along course start arrow; no absolute yaw sensor inference",
+  "reference": "robot124/course/ee211_24fall/assets/images/proj_description_pic1.png",
+  "axes": {
+    "forward": "start arrow",
+    "left": "90 degrees counterclockwise from the start arrow"
+  },
+  "nodes": [
+    "START",
+    "STOP",
+    "PICK",
+    "TRAFFIC",
+    "PLACE",
+    "PARK"
+  ],
+  "task_edges": [
+    [
+      "START",
+      "STOP"
+    ],
+    [
+      "STOP",
+      "PICK"
+    ],
+    [
+      "PICK",
+      "TRAFFIC"
+    ],
+    [
+      "TRAFFIC",
+      "PLACE"
+    ],
+    [
+      "PLACE",
+      "PARK"
+    ],
+    [
+      "PARK",
+      "START"
+    ]
+  ],
+  "directed_relations": {
+    "START_STOP": [
+      "forward",
+      "left"
+    ],
+    "STOP_PICK": [
+      "left",
+      "backward"
+    ],
+    "PICK_TRAFFIC_PLACE": [
+      "right"
+    ],
+    "PLACE_PARK": [
+      "forward"
+    ]
+  },
+  "relation_uncertainty_m": 0.15,
+  "corner_front_range_m": 0.85,
+  "search_direction_weight_m": 3.0,
+  "metric_fixture_goals_used": false,
+  "node_regions": {
+    "stop": [
+      "forward",
+      "left"
+    ],
+    "pick": [
+      "backward",
+      "left"
+    ],
+    "table": [
+      "backward"
+    ],
+    "traffic": [
+      "backward"
+    ]
+  },
+  "stop_gap_m": 0.3,
+  "stop_gap_tolerance_m": 0.02,
+  "stop_distance_reference": "front_envelope",
+  "stop_approach_replans": 6,
+  "stop_control_tolerance_m": 0.01,
+  "pick_departure_minimum_progress_m": 0.15,
+  "stop_low_speed_release_estimated_m": 0.65
+}
