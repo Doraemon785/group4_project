@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<!-- Mounted at the URDF imu_joint transform by gazebo_course.launch.py.
+     Noise values are simulation assumptions, not hardware calibration. -->
+<sdf version="1.7">
+  <sensor name="base_imu" type="imu">
+    <always_on>true</always_on>
+    <update_rate>100</update_rate>
+    <visualize>false</visualize>
+    <imu>
+      <angular_velocity>
+        <x><noise type="gaussian"><mean>0</mean><stddev>0.002</stddev></noise></x>
+        <y><noise type="gaussian"><mean>0</mean><stddev>0.002</stddev></noise></y>
+        <z><noise type="gaussian"><mean>0</mean><stddev>0.002</stddev></noise></z>
+      </angular_velocity>
+      <linear_acceleration>
+        <x><noise type="gaussian"><mean>0</mean><stddev>0.02</stddev></noise></x>
+        <y><noise type="gaussian"><mean>0</mean><stddev>0.02</stddev></noise></y>
+        <z><noise type="gaussian"><mean>0</mean><stddev>0.02</stddev></noise></z>
+      </linear_acceleration>
+    </imu>
+    <plugin name="base_imu_ros" filename="libgazebo_ros_imu_sensor.so">
+      <ros><remapping>~/out:=/imu/data</remapping></ros>
+      <frame_name>imu_link</frame_name>
+      <initial_orientation_as_reference>false</initial_orientation_as_reference>
+    </plugin>
+  </sensor>
+</sdf>

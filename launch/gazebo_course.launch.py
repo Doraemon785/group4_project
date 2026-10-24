@@ -1,16 +1,17 @@
-"""Present the course and accepted robot colliders in a fixed START pose."""
+"""Load the course, robot colliders and optional simulation sensors."""
 from copy import deepcopy
 from pathlib import Path
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, LogInfo, OpaqueFunction, TimerAction
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.substitutions import FindPackageShare
+from launch_ros.actions import Node
 
 
 def _prepare_scene(context):
@@ -25,15 +26,21 @@ def _prepare_scene(context):
         for collision in source.findall('collision'):
             link.append(deepcopy(collision))
 
+    dynamic = IfCondition(LaunchConfiguration('dynamic')).evaluate(context)
     # Static initial-pose presentation: fixed-joint reduction retains massless
     # sensor visuals. Repository joint types remain movable for later control.
     for joint in robot.findall('joint'):
+        if dynamic and joint.get('name') in ('left_wheel_joint', 'right_wheel_joint'):
+            continue
         joint.set('type', 'fixed')
         for tag in ('axis', 'limit', 'dynamics', 'mimic', 'safety_controller'):
             for element in list(joint.findall(tag)):
                 joint.remove(element)
     gazebo = ET.SubElement(robot, 'gazebo')
-    ET.SubElement(gazebo, 'static').text = 'true'
+    ET.SubElement(gazebo, 'static').text = 'false' if dynamic else 'true'
+    # RViz resolves package:// mesh URIs; Gazebo's SDF converter needs real paths.
+    # Preserve the ROS description before rewriting meshes for Gazebo.
+    robot_ros_description = ET.tostring(robot, encoding='unicode')
     for mesh in robot.iter('mesh'):
         uri = mesh.get('filename', '')
         if uri.startswith('package://tony_slam/'):
@@ -62,6 +69,45 @@ def _prepare_scene(context):
         if before != after:
             raise RuntimeError(f'Gazebo dropped {tag} geometry: {before} -> {after}')
     model.set('name', 'tony_slam_robot')
+    imu_enabled = IfCondition(LaunchConfiguration('enable_imu')).evaluate(context)
+    imu_tf = []
+    if imu_enabled:
+        # Fixed-joint reduction leaves base_link. Attach at the original IMU
+        # mounting transform and publish that same transform for the EKF.
+        joint = robot.find("joint[@name='imu_joint']")
+        if (joint is None or joint.find('parent').get('link') != 'base_link'
+                or joint.find('child').get('link') != 'imu_link'):
+            raise ValueError('Expected imu_joint directly between base_link and imu_link')
+        origin = joint.find('origin')
+        xyz = origin.get('xyz', '0 0 0').split()
+        rpy = origin.get('rpy', '0 0 0').split()
+        sensor = ET.parse(share / 'gazebo' / 'imu_sensor.sdf').getroot().find('sensor')
+        ET.SubElement(sensor, 'pose').text = ' '.join(xyz + rpy)
+        model.find("link[@name='base_link']").append(sensor)
+        imu_tf = [Node(
+            package='tf2_ros', executable='static_transform_publisher',
+            name='base_imu_mount_tf', output='screen',
+            parameters=[{'use_sim_time': True}],
+            arguments=['--x', xyz[0], '--y', xyz[1], '--z', xyz[2],
+                       '--roll', rpy[0], '--pitch', rpy[1], '--yaw', rpy[2],
+                       '--frame-id', 'base_link', '--child-frame-id', 'imu_link'])]
+    if dynamic:
+        for plugin in ET.parse(share / 'gazebo' / 'drive_plugins.sdf').getroot().findall('plugin'):
+            if plugin.get('filename') == 'libtony_reset_safe_diff_drive.so':
+                plugin.set('filename', str(Path(get_package_prefix('tony_slam')) / 'lib' / plugin.get('filename')))
+            model.append(plugin)
+        laser = ET.parse(share / 'gazebo' / 'laser_sensor.sdf').getroot().find('sensor')
+        model.find("link[@name='base_link']").append(laser)
+        # Low caster sliding friction approximates a passive rolling ball.
+        for collision in model.findall('link/collision'):
+            if 'front_caster' in collision.get('name', ''):
+                surface = ET.SubElement(collision, 'surface')
+                ode = ET.SubElement(ET.SubElement(surface, 'friction'), 'ode')
+                ET.SubElement(ode, 'mu').text = '0.01'
+                ET.SubElement(ode, 'mu2').text = '0.01'
+        imu_tf = [Node(package='robot_state_publisher', executable='robot_state_publisher',
+                       parameters=[{'use_sim_time': True, 'robot_description': robot_ros_description}],
+                       output='screen')]
     pose = model.find('pose')
     if pose is None:
         pose = ET.SubElement(model, 'pose')
@@ -84,15 +130,19 @@ def _prepare_scene(context):
         ET.SubElement(camera, 'view_controller').text = 'orbit'
     world_path = runtime / 'course_with_robot.world'
     tree.write(world_path, encoding='utf-8', xml_declaration=True)
-    # This is a static presentation, so no ROS simulation plugins are required.
     # Keep Gazebo transport local instead of advertising the Wi-Fi interface.
     env = {'GAZEBO_IP': '127.0.0.1',
-           'GAZEBO_MASTER_URI': 'http://127.0.0.1:11345',
+           'GAZEBO_MASTER_URI': LaunchConfiguration('gazebo_master_uri').perform(context),
            'GAZEBO_MODEL_DATABASE_URI': '',
            'GTK_PATH': '', 'GTK_MODULES': '', 'GTK_EXE_PREFIX': ''}
-    return [
+    # gazebo_ros_init supplies the ROS context and /clock for sensor and EKF.
+    # The native presentation branch remains available with enable_imu=false.
+    server = ['gzserver', str(world_path)]
+    if imu_enabled:
+        server += ['-s', 'libgazebo_ros_init.so']
+    return imu_tf + [
         LogInfo(msg=f'Robot at START: {pose.text}; reviewed colliders retained. Runtime scene: {world_path}'),
-        ExecuteProcess(cmd=['gzserver', str(world_path)], additional_env=env, output='screen'),
+        ExecuteProcess(cmd=server, additional_env=env, output='screen'),
         ExecuteProcess(cmd=['gzclient'], additional_env=env, output='screen',
                        condition=IfCondition(LaunchConfiguration('gui'))),
         TimerAction(period=8.0, actions=[ExecuteProcess(
@@ -113,6 +163,9 @@ def generate_launch_description():
         DeclareLaunchArgument('robot_z', default_value='0.0178'),
         DeclareLaunchArgument('robot_yaw', default_value='3.141593'),
         DeclareLaunchArgument('gui', default_value='true'),
+        DeclareLaunchArgument('enable_imu', default_value='false'),
+        DeclareLaunchArgument('dynamic', default_value='false'),
+        DeclareLaunchArgument('gazebo_master_uri', default_value='http://127.0.0.1:11345'),
         DeclareLaunchArgument('show_collisions', default_value='true'),
         OpaqueFunction(function=_prepare_scene),
     ])

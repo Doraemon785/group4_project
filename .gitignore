@@ -20,3 +20,10 @@ Thumbs.db
 *.db3
 *.mcap
 *.log
+
+# Local project history, legacy references and runtime records
+/Docs/context/
+/course/
+/NOTES.md
+/logs/
+/artifacts/
