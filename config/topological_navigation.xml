@@ -1,0 +1,40 @@
+<!-- One supervised action, rolling goals. Uncertainty halts FollowPath before
+     collision-checked Nav2 observations. No map clearing to resolve semantics. -->
+<root main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <ReactiveFallback name="TopologyPolicy">
+      <TopologyGuard mode="navigate">
+        <RecoveryNode number_of_retries="2" name="NavigationRecovery">
+          <PipelineSequence name="ContinuousNavigation">
+            <RateController hz="2.0">
+              <GoalUpdater input_goal="{goal}" output_goal="{updated_goal}">
+                <ComputePathToPose goal="{updated_goal}" path="{path}" planner_id="GridBased"/>
+              </GoalUpdater>
+            </RateController>
+            <FollowPath path="{path}" controller_id="FollowPath"/>
+          </PipelineSequence>
+          <Sequence>
+            <ClearEntireCostmap service_name="local_costmap/clear_entirely_local_costmap"/>
+            <Wait wait_duration="1"/>
+          </Sequence>
+        </RecoveryNode>
+      </TopologyGuard>
+      <TopologyGuard mode="observe">
+        <Sequence>
+          <Spin spin_dist="0.35" time_allowance="8.0"/>
+          <Wait wait_duration="1"/>
+          <Spin spin_dist="-0.35" time_allowance="8.0"/>
+          <Wait wait_duration="1"/>
+        </Sequence>
+      </TopologyGuard>
+      <TopologyGuard mode="backup">
+        <Sequence>
+          <BackUp backup_dist="0.10" backup_speed="0.04" time_allowance="8.0"/>
+          <Wait wait_duration="1"/>
+        </Sequence>
+      </TopologyGuard>
+      <!-- No command while waiting for the first fresh mission heartbeat. -->
+      <KeepRunningUntilFailure><AlwaysSuccess/></KeepRunningUntilFailure>
+    </ReactiveFallback>
+  </BehaviorTree>
+</root>

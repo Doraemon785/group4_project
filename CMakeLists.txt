@@ -39,6 +39,12 @@ install(TARGETS reset_safe_ekf_node DESTINATION lib/${PROJECT_NAME})
 
 find_package(gazebo_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(behaviortree_cpp_v3 REQUIRED)
+add_library(tony_topology_bt SHARED src/topology_bt.cpp)
+target_compile_features(tony_topology_bt PRIVATE cxx_std_17)
+target_compile_definitions(tony_topology_bt PRIVATE BT_PLUGIN_EXPORT)
+ament_target_dependencies(tony_topology_bt rclcpp std_msgs behaviortree_cpp_v3)
+install(TARGETS tony_topology_bt LIBRARY DESTINATION lib)
 find_package(rviz_common REQUIRED)
 find_package(rviz_default_plugins REQUIRED)
 find_package(rviz_rendering REQUIRED)
@@ -76,6 +82,10 @@ install(FILES
   config/nav2_slam.yaml
   config/slam_toolbox.yaml
   config/traffic.yaml
+  config/topological_route.yaml
+  config/topological_control.yaml
+  config/course_events.yaml
+  config/topological_navigation.xml
   DESTINATION share/${PROJECT_NAME}/config)
 install(FILES
   launch/gazebo_course.launch.py
@@ -83,6 +93,9 @@ install(FILES
   launch/slam_navigation.launch.py
   launch/traffic_test.launch.py
   launch/traffic_test_stack.launch.py
+  launch/topological_navigation.launch.py
+  launch/topological_test.launch.py
+  launch/topological_test_stack.launch.py
   DESTINATION share/${PROJECT_NAME}/launch)
 install(FILES
   rviz/collision_compare_side_by_side.rviz
@@ -99,6 +112,9 @@ install(PROGRAMS
   scripts/traffic_velocity_gate.py
   scripts/traffic_test_scene.py
   scripts/traffic_session_manager.py
+  scripts/topological_mission.py
+  scripts/course_event_scheduler.py
+  scripts/signed_wheel_odometry.py
   DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS
   scripts/generate_collision_urdf.py

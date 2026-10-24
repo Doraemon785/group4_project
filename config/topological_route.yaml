@@ -1,0 +1,10 @@
+# Symbolic connectivity only: no surveyed positions, lengths or scene dimensions.
+mission: outer_lap
+start: observed_on_activation
+boundary_side: right
+transitions:
+  - {id: corner_1, detect: boundary_corner, exit: left}
+  - {id: corner_2, detect: boundary_corner, exit: left}
+  - {id: corner_3, detect: boundary_corner, exit: left}
+  - {id: corner_4, detect: boundary_corner, exit: left}
+finish: revisit_observed_start

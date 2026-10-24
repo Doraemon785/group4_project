@@ -1,5 +1,6 @@
 """Load the course, robot colliders and optional simulation sensors."""
 from copy import deepcopy
+import hashlib
 from pathlib import Path
 import subprocess
 import tempfile
@@ -12,6 +13,7 @@ from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.substitutions import FindPackageShare
 from launch_ros.actions import Node
+from tony_slam_traffic.desktop import native_gui_environment
 
 
 def _prepare_scene(context):
@@ -109,12 +111,18 @@ def _prepare_scene(context):
                 ET.SubElement(ode, 'mu2').text = '0.01'
         imu_tf = [Node(package='robot_state_publisher', executable='robot_state_publisher',
                        parameters=[{'use_sim_time': True, 'robot_description': robot_ros_description}],
-                       output='screen')]
+                       output='screen'),
+                  Node(package='tony_slam',executable='signed_wheel_odometry.py',
+                       parameters=[{'use_sim_time':True}],output='screen')]
     pose = model.find('pose')
     if pose is None:
         pose = ET.SubElement(model, 'pose')
     coords = [LaunchConfiguration(n).perform(context)
               for n in ('robot_x', 'robot_y', 'robot_z')]
+    scale = [float(LaunchConfiguration('scene_scale_'+axis).perform(context)) for axis in ('x','y')]
+    if not all(0.4 <= value <= 3.0 for value in scale):
+        raise ValueError('Scene scales must lie between 0.4 and 3.0')
+    coords[:2] = [str(float(value)*factor) for value,factor in zip(coords[:2],scale)]
     yaw = LaunchConfiguration('robot_yaw').perform(context)
     pose.text = ' '.join([*coords, '0', '0', yaw])
     (runtime / 'robot_with_collisions.sdf').write_text(
@@ -122,6 +130,17 @@ def _prepare_scene(context):
 
     tree = ET.parse(LaunchConfiguration('world').perform(context))
     world = tree.getroot().find('world')
+    # Simulator-only variation: robot geometry and sensor calibration stay unchanged.
+    for item in world.findall('model'):
+        item_pose = item.find('pose')
+        if item_pose is not None:
+            values = item_pose.text.split()
+            values[:2] = [str(float(value)*factor) for value,factor in zip(values[:2],scale)]
+            item_pose.text = ' '.join(values)
+        for size in item.findall('.//geometry/box/size'):
+            values = size.text.split()
+            values[:2] = [str(float(value)*factor) for value,factor in zip(values[:2],scale)]
+            size.text = ' '.join(values)
     if world.find("model[@name='tony_slam_robot']") is not None:
         raise ValueError('The source world already contains tony_slam_robot')
     world.append(model)
@@ -151,6 +170,13 @@ def _prepare_scene(context):
            'GAZEBO_MASTER_URI': LaunchConfiguration('gazebo_master_uri').perform(context),
            'GAZEBO_MODEL_DATABASE_URI': '',
            'GTK_PATH': '', 'GTK_MODULES': '', 'GTK_EXE_PREFIX': ''}
+    # Gazebo 11 fetches initial rendering geometry through Ignition /scene_info,
+    # independently of the legacy master URI. Shared partitions mix dimensions
+    # from one world with poses from another, including server-side cameras.
+    env['IGN_PARTITION'] = 'tony_slam_'+hashlib.sha256(
+        env['GAZEBO_MASTER_URI'].encode()).hexdigest()[:12]
+    process_env = native_gui_environment()
+    process_env.update(env)
     # gazebo_ros_init supplies the ROS context and /clock for sensor and EKF.
     # The native presentation branch remains available with enable_imu=false.
     server = ['gzserver', str(world_path)]
@@ -160,14 +186,15 @@ def _prepare_scene(context):
         server += ['-s', 'libgazebo_ros_factory.so']
     return imu_tf + [
         LogInfo(msg=f'Robot at START: {pose.text}; reviewed colliders retained. Runtime scene: {world_path}'),
-        ExecuteProcess(cmd=server, additional_env=env, output='screen'),
-        ExecuteProcess(cmd=['gzclient'], additional_env=env, output='screen',
+        LogInfo(msg=f"Gazebo transport: {env['GAZEBO_MASTER_URI']}; Ignition partition: {env['IGN_PARTITION']}"),
+        ExecuteProcess(cmd=server, env=process_env, output='screen'),
+        ExecuteProcess(cmd=['gzclient'], env=process_env, output='screen',
                        condition=IfCondition(LaunchConfiguration('gui'))),
         TimerAction(period=8.0, actions=[ExecuteProcess(
             cmd=['gz', 'topic', '-p', f"/gazebo/{world.get('name')}/request", '-m',
                  'id: 1 request: "show_collision" data: "tony_slam_robot"'],
             condition=IfCondition(LaunchConfiguration('show_collisions')),
-            additional_env=env, output='screen')]),
+            env=process_env, output='screen')]),
     ]
 
 
@@ -185,6 +212,8 @@ def generate_launch_description():
         DeclareLaunchArgument('dynamic', default_value='false'),
         DeclareLaunchArgument('traffic_test', default_value='false'),
         DeclareLaunchArgument('initial_stop', default_value='false'),
+        DeclareLaunchArgument('scene_scale_x', default_value='1.0'),
+        DeclareLaunchArgument('scene_scale_y', default_value='1.0'),
         DeclareLaunchArgument('gazebo_master_uri', default_value='http://127.0.0.1:11345'),
         DeclareLaunchArgument('show_collisions', default_value='true'),
         OpaqueFunction(function=_prepare_scene),

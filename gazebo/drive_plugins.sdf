@@ -1,6 +1,6 @@
 <sdf version="1.7">
   <plugin name="wheel_drive" filename="libtony_reset_safe_diff_drive.so">
-    <ros><remapping>odom:=/wheel/odometry</remapping></ros>
+    <ros><remapping>odom:=/wheel/odometry_raw</remapping></ros>
     <update_rate>50</update_rate><left_joint>left_wheel_joint</left_joint><right_joint>right_wheel_joint</right_joint>
     <wheel_separation>0.233</wheel_separation><wheel_diameter>0.0715</wheel_diameter>
     <max_wheel_torque>2</max_wheel_torque><max_wheel_acceleration>0.3</max_wheel_acceleration>

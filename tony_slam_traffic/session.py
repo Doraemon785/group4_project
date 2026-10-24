@@ -32,6 +32,14 @@ class TrafficSessionManager(Node):
                               ('gazebo_master_uri', 'http://127.0.0.1:11370')]:
             value = self.declare_parameter(name, default).value
             self.arguments[name] = str(value).lower() if isinstance(value, bool) else str(value)
+        self.stack_launch = 'traffic_test_stack.launch.py'
+        self.topology = self.declare_parameter('topology', False).value
+        if self.topology:
+            self.stack_launch = 'topological_test_stack.launch.py'
+            for name, default in [('scene_scale_x', 1.), ('scene_scale_y', 1.),
+                                  ('scenario_enabled', True), ('autostart_mission', False)]:
+                value = self.declare_parameter(name, default).value
+                self.arguments[name] = str(value).lower() if isinstance(value, bool) else str(value)
         key = (os.environ.get('ROS_DOMAIN_ID', '0') + self.arguments['gazebo_master_uri']).encode()
         self.owner_lock = open('/tmp/tony_traffic_owner_' + hashlib.sha256(key).hexdigest()[:16] + '.lock', 'a')
         try:
@@ -61,6 +69,9 @@ class TrafficSessionManager(Node):
         self.create_subscription(Clock, '/clock', self.on_clock, qos_profile_sensor_data)
         self.create_subscription(OccupancyGrid, '/map', self.on_map, latched())
         self.create_subscription(String, '/traffic/state', self.on_traffic, latched())
+        if self.topology:
+            self.create_subscription(String, '/mission/state', self.on_mission, latched())
+            self.create_subscription(String, '/scenario/state', self.on_scenario, latched())
         self.lifecycle = self.create_client(GetState, '/bt_navigator/get_state')
         self.create_timer(.25, self.tick)
         self.worker = threading.Thread(target=self.run, name='traffic-stack-owner', daemon=True)
@@ -94,6 +105,15 @@ class TrafficSessionManager(Node):
                 response.message = 'Full reset scheduled; both RViz windows will reopen.'
         return response
 
+    def on_mission(self, message):
+        with self.lock:
+            if json.loads(message.data).get('ready'):
+                self.observed['mission'] = time.monotonic()
+
+    def on_scenario(self, message):
+        with self.lock:
+            self.observed['scenario'] = time.monotonic()
+
     def tick(self):
         with self.lock:
             now = time.monotonic()
@@ -107,7 +127,8 @@ class TrafficSessionManager(Node):
                 if now >= self.next_lifecycle and self.lifecycle_future is None and self.lifecycle.service_is_ready():
                     self.lifecycle_future = self.lifecycle.call_async(GetState.Request())
                     self.next_lifecycle = now + 1.
-                fresh = all(now - self.observed.get(key, 0.) < 3. for key in ('clock', 'map', 'traffic'))
+                required = ('clock', 'map', 'traffic', 'mission', 'scenario') if self.topology else ('clock', 'map', 'traffic')
+                fresh = all(now - self.observed.get(key, 0.) < 3. for key in required)
                 sensors = self.traffic and not self.traffic.get('vision_fault', True) and not self.traffic.get('scan_fault', True)
                 map_current = self.clock_value is not None and self.map_stamp is not None and self.map_stamp <= self.clock_value + .5
                 if self.phase == 'starting' and fresh and sensors and map_current and self.lifecycle_ready:
@@ -177,7 +198,7 @@ class TrafficSessionManager(Node):
             self.next_lifecycle = 0.
             self.start_time = time.monotonic()
             self.log_path = str(self.root / f'generation-{self.generation:04d}.log')
-            command = ['ros2', 'launch', 'tony_slam', 'traffic_test_stack.launch.py']
+            command = ['ros2', 'launch', 'tony_slam', self.stack_launch]
             command += [f'{key}:={value}' for key, value in self.arguments.items()]
             with open(self.log_path, 'w') as log:
                 self.process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,

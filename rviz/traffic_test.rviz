@@ -91,6 +91,26 @@ Visualization Manager:
       Durability Policy: Volatile
       History Policy: Keep Last
       Depth: 2
+  - Class: rviz_default_plugins/MarkerArray
+    Enabled: true
+    Name: Learned topology and current goal
+    Topic:
+      Value: /mission/markers
+      Reliability Policy: Reliable
+      Durability Policy: Transient Local
+      History Policy: Keep Last
+      Depth: 1
+  - Class: rviz_default_plugins/Polygon
+    Enabled: true
+    Name: Projected robot footprint
+    Color: 255; 180; 40
+    Alpha: 0.9
+    Topic:
+      Value: /local_costmap/published_footprint
+      Reliability Policy: Reliable
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Depth: 5
   Enabled: true
   Global Options:
     Background Color: 48; 48; 48

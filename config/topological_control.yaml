@@ -1,0 +1,12 @@
+topological_mission:
+  ros__parameters:
+    use_sim_time: true
+    preferred_wall_clearance: 0.38
+    footprint_clearance: 0.19
+    lookahead: 0.95
+    min_lookahead: 0.45
+    goal_update_distance: 0.12
+    geometry_timeout: 35.0
+    observe_delay: 1.5
+    recovery_attempts: 2
+    autostart: false

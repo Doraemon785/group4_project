@@ -7,7 +7,8 @@ front_marker_detector:
 slam_scan_filter:
   ros__parameters:
     use_sim_time: true
-    sync_tolerance: 0.06
+    # Cover one 15 Hz camera period; TF compensates the actual acquisition times.
+    sync_tolerance: 0.075
     pending_timeout: 0.4
     depth_tolerance: 0.10
     mask_margin_px: 4

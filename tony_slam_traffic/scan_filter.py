@@ -23,7 +23,7 @@ class SlamScanFilter(Node):
     def __init__(self):
         super().__init__('slam_scan_filter')
         cv2.setNumThreads(1)
-        for name, default in {'sync_tolerance': .06, 'pending_timeout': .4,
+        for name, default in {'sync_tolerance': .075, 'pending_timeout': .4,
                               'depth_tolerance': .10, 'mask_margin_px': 4,
                               'front_half_angle': .65}.items():
             self.declare_parameter(name, default)
@@ -57,6 +57,17 @@ class SlamScanFilter(Node):
         return candidate if abs(stamp_seconds(candidate.header.stamp)-stamp) <= self.get_parameter('sync_tolerance').value else None
 
     def process(self):
+        # Drain a bounded batch: an unmatched old frame must not delay all
+        # newer, fully synchronized scans behind it.
+        for _ in range(4):
+            count = len(self.pending)
+            if not count:
+                return
+            self.process_one()
+            if len(self.pending) == count:
+                return
+
+    def process_one(self):
         if not self.pending:
             return
         scan, received = self.pending[0]
@@ -92,7 +103,8 @@ class SlamScanFilter(Node):
             reason = str(error)
         else:
             reason = 'Waiting for synchronized RGB masks, depth, intrinsics and TF'
-        if time.monotonic()-received > self.get_parameter('pending_timeout').value:
+        missed_image = mask_msg is None and self.masks and stamp_seconds(self.masks[-1].header.stamp) > stamp+self.get_parameter('sync_tolerance').value
+        if missed_image or time.monotonic()-received > self.get_parameter('pending_timeout').value:
             # No raw-scan fallback: a missing camera must never contaminate SLAM.
             self.pending.popleft()
             publish_json(self.diagnostics, {'stamp': stamp, 'dropped': True, 'reason': reason})

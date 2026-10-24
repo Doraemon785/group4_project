@@ -1,0 +1,10 @@
+# Test fixture knowledge only. Never loaded by the robot's mission node.
+stop:
+  after: corner_1
+  edge_fraction: 0.36
+  stopped_duration: 5.0
+light:
+  after: corner_3
+  edge_fraction: 0.57
+  stopped_duration: 5.0
+  green_duration: 1.5

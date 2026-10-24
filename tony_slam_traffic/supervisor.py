@@ -10,6 +10,7 @@ from rclpy.clock import Clock, ClockType
 from rclpy.executors import MultiThreadedExecutor, ExternalShutdownException
 from rclpy.node import Node
 from nav2_msgs.action import NavigateToPose, NavigateThroughPoses
+from geometry_msgs.msg import PoseStamped
 from std_msgs.msg import String
 from .common import latched, publish_json
 from .vision import TrafficPolicy
@@ -24,10 +25,12 @@ class TrafficSupervisor(Node):
         self.policy = TrafficPolicy(self.get_parameter('stop_clear_seconds').value,
             self.get_parameter('green_confirm_seconds').value, self.get_parameter('vision_timeout').value)
         self.lock = threading.RLock(); self.owner = None
+        self.latest_mission_goal = None; self.mission_goal_received = 0.
         self.last_scan = 0.
         self.state_pub = self.create_publisher(String, '/traffic/state', latched())
         self.create_subscription(String, '/perception/markers', self.on_detection, 5)
         self.create_subscription(String, '/perception/filter_status', self.on_scan_status, 5)
+        self.create_subscription(PoseStamped, '/goal_update', self.on_mission_goal, 1)
         self.create_timer(.05, self.tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
         group = ReentrantCallbackGroup()
         self.backends = {}; self.servers = []
@@ -67,6 +70,21 @@ class TrafficSupervisor(Node):
 
     def tick(self):
         publish_json(self.state_pub, self.state())
+
+    def on_mission_goal(self, message):
+        with self.lock:
+            self.latest_mission_goal=message; self.mission_goal_received=time.monotonic()
+
+    def request_for_resume(self, request):
+        request=deepcopy(request)
+        # A rolling task has one public action, whose original pose is now in
+        # the past. Ordinary final-pose requests retain their original target.
+        if hasattr(request,'pose') and request.behavior_tree.endswith('/topological_navigation.xml'):
+            with self.lock:
+                if self.latest_mission_goal is None or time.monotonic()-self.mission_goal_received>.8:
+                    return None
+                request.pose=deepcopy(self.latest_mission_goal)
+        return request
 
     def execute(self, handle, action_name, action_type):
         client = self.backends[action_name]
@@ -111,7 +129,9 @@ class TrafficSupervisor(Node):
                     else:
                         handle.abort(); return outcome.result
                 if not hold and backend is None and send is None and client.server_is_ready():
-                    request = deepcopy(handle.request)
+                    request = self.request_for_resume(handle.request)
+                    if request is None:
+                        time.sleep(.02); continue
                     poses = [request.pose] if hasattr(request,'pose') else request.poses
                     for pose in poses:pose.header.stamp = self.get_clock().now().to_msg()
                     def feedback(message):

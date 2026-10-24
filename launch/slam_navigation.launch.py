@@ -1,5 +1,4 @@
 """Gazebo sensors, wheel/IMU EKF, online mapping and interactive navigation."""
-import os
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
@@ -10,15 +9,14 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node, SetRemap
 from launch_ros.parameter_descriptions import ParameterValue
+from tony_slam_traffic.desktop import native_gui_environment
 
 
 def setup(_context):
     share = Path(get_package_share_directory('tony_slam'))
     nav = Path(get_package_share_directory('nav2_bringup'))
     mapping = Path(get_package_share_directory('slam_toolbox'))
-    rviz_env = {key: value for key, value in os.environ.items()
-                if not key.startswith('SNAP') and key not in
-                {'LOCPATH', 'GTK_PATH', 'GTK_EXE_PREFIX', 'GTK_MODULES'}}
+    rviz_env = native_gui_environment()
 
     def include(path, arguments):
         return IncludeLaunchDescription(
@@ -32,6 +30,8 @@ def setup(_context):
             'gazebo_master_uri': LaunchConfiguration('gazebo_master_uri'),
             'traffic_test': LaunchConfiguration('traffic_test'),
             'initial_stop': LaunchConfiguration('initial_stop'),
+            'scene_scale_x': LaunchConfiguration('scene_scale_x'),
+            'scene_scale_y': LaunchConfiguration('scene_scale_y'),
         }),
         Node(package='tony_slam', executable='reset_safe_ekf_node',
              name='ekf_filter_node',
@@ -48,7 +48,7 @@ def setup(_context):
                        for action in ['navigate_to_pose','navigate_through_poses']
                        for part in ['send_goal','get_result','cancel_goal','feedback','status']],
         include(nav / 'launch/navigation_launch.py', {
-            'params_file': str(share / 'config/nav2_slam.yaml'),
+            'params_file': LaunchConfiguration('nav2_params'),
             'use_sim_time': 'true', 'autostart': 'true',
             'use_composition': 'False',
         })]),
@@ -80,6 +80,10 @@ def generate_launch_description():
         DeclareLaunchArgument('rviz', default_value='true'),
         DeclareLaunchArgument('traffic_test', default_value='false'),
         DeclareLaunchArgument('initial_stop', default_value='false'),
+        DeclareLaunchArgument('scene_scale_x', default_value='1.0'),
+        DeclareLaunchArgument('scene_scale_y', default_value='1.0'),
+        DeclareLaunchArgument('nav2_params', default_value=str(
+            Path(get_package_share_directory('tony_slam'))/'config/nav2_slam.yaml')),
         DeclareLaunchArgument('map_view', default_value='false'),
         DeclareLaunchArgument('rviz_config', default_value=str(
             Path(get_package_share_directory('tony_slam'))/'rviz/slam_navigation.rviz')),

@@ -52,6 +52,10 @@ class TrafficTestScene(Node):
         for kind in self.items:
             self.create_subscription(PointStamped,'/traffic/test/place_'+kind,
                 lambda point,k=kind:self.place(k,point),10)
+            # Test automation already owns simulator coordinates. Avoid a
+            # moving-robot map/world round trip for physical fixture placement.
+            self.create_subscription(PointStamped,'/traffic/test/place_'+kind+'_world',
+                lambda point,k=kind:self.place_world(k,point),10)
         self.create_timer(.5,self.publish,clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     def call(self,client,request):
@@ -140,6 +144,21 @@ class TrafficTestScene(Node):
             item['yaw']=math.atan2(pose.position.y-item['y'],pose.position.x-item['x'])
             if item['present']:self.apply(kind,True)
             self.status=f'{kind} position selected; fixed center height 0.496 m'
+        except Exception as error:self.status=str(error)
+        self.publish()
+
+    def place_world(self,kind,point):
+        try:
+            if point.header.frame_id!='world':raise ValueError('Fixture world placement requires world frame')
+            x,y=point.point.x,point.point.y
+            if not all(math.isfinite(value) for value in [x,y]):raise ValueError('Invalid fixture position')
+            robot=self.call(self.physical,GetEntityState.Request(name='tony_slam_robot',reference_frame='world')).state.pose
+            if math.hypot(robot.position.x-x,robot.position.y-y)<.45:
+                raise ValueError('Place fixture at least 0.45m from the robot')
+            item=self.items[kind]
+            item.update(x=x,y=y,yaw=math.atan2(robot.position.y-y,robot.position.x-x))
+            if item['present']:self.apply(kind,True)
+            self.status=f'{kind}: physical test placement selected'
         except Exception as error:self.status=str(error)
         self.publish()
 
