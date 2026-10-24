@@ -98,6 +98,8 @@ def _prepare_scene(context):
             model.append(plugin)
         laser = ET.parse(share / 'gazebo' / 'laser_sensor.sdf').getroot().find('sensor')
         model.find("link[@name='base_link']").append(laser)
+        camera = ET.parse(share / 'gazebo/front_camera.sdf').getroot().find('sensor')
+        model.find("link[@name='base_link']").append(camera)
         # Low caster sliding friction approximates a passive rolling ball.
         for collision in model.findall('link/collision'):
             if 'front_caster' in collision.get('name', ''):
@@ -123,11 +125,25 @@ def _prepare_scene(context):
     if world.find("model[@name='tony_slam_robot']") is not None:
         raise ValueError('The source world already contains tony_slam_robot')
     world.append(model)
+    traffic_test = IfCondition(LaunchConfiguration('traffic_test')).evaluate(context)
+    if traffic_test:
+        plugin = ET.SubElement(world, 'plugin', {
+            'name': 'traffic_test_state', 'filename': 'libgazebo_ros_state.so'})
+        ET.SubElement(ET.SubElement(plugin, 'ros'), 'namespace').text = '/traffic/test/gazebo'
+        ET.SubElement(plugin, 'update_rate').text = '10'
+        if IfCondition(LaunchConfiguration('initial_stop')).evaluate(context):
+            from tony_slam_traffic.props import marker_sdf
+            sign = ET.fromstring(marker_sdf('traffic_test_stop_initial','stop','red',share)).find('model')
+            ET.SubElement(sign,'pose').text = '-3.501803 3.055563 0.496 0 0 0'
+            world.append(sign)
     if world.find('gui') is None:
         gui = ET.SubElement(world, 'gui')
         camera = ET.SubElement(gui, 'camera', {'name': 'course_camera'})
         ET.SubElement(camera, 'pose').text = '0 -8.5 10 0 0.85 1.57079632679'
         ET.SubElement(camera, 'view_controller').text = 'orbit'
+    if traffic_test:
+        ET.SubElement(world.find('gui'), 'plugin', {'name': 'traffic_test_gui_sync',
+            'filename': str(Path(get_package_prefix('tony_slam')) / 'lib/libtony_traffic_gui_sync.so')})
     world_path = runtime / 'course_with_robot.world'
     tree.write(world_path, encoding='utf-8', xml_declaration=True)
     # Keep Gazebo transport local instead of advertising the Wi-Fi interface.
@@ -140,6 +156,8 @@ def _prepare_scene(context):
     server = ['gzserver', str(world_path)]
     if imu_enabled:
         server += ['-s', 'libgazebo_ros_init.so']
+    if traffic_test:
+        server += ['-s', 'libgazebo_ros_factory.so']
     return imu_tf + [
         LogInfo(msg=f'Robot at START: {pose.text}; reviewed colliders retained. Runtime scene: {world_path}'),
         ExecuteProcess(cmd=server, additional_env=env, output='screen'),
@@ -165,6 +183,8 @@ def generate_launch_description():
         DeclareLaunchArgument('gui', default_value='true'),
         DeclareLaunchArgument('enable_imu', default_value='false'),
         DeclareLaunchArgument('dynamic', default_value='false'),
+        DeclareLaunchArgument('traffic_test', default_value='false'),
+        DeclareLaunchArgument('initial_stop', default_value='false'),
         DeclareLaunchArgument('gazebo_master_uri', default_value='http://127.0.0.1:11345'),
         DeclareLaunchArgument('show_collisions', default_value='true'),
         OpaqueFunction(function=_prepare_scene),

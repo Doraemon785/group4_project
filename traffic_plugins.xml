@@ -1,0 +1,11 @@
+<library path="tony_traffic_test_panel">
+  <class name="tony_slam/TrafficTest" type="tony_slam::TrafficTestPanel" base_class_type="rviz_common::Panel">
+    <description>Physical STOP/ball controls and camera traffic state.</description>
+  </class>
+  <class name="tony_slam/PlaceStop" type="tony_slam::PlaceStopTool" base_class_type="rviz_common::Tool">
+    <description>Select STOP marker ground XY.</description>
+  </class>
+  <class name="tony_slam/PlaceLight" type="tony_slam::PlaceLightTool" base_class_type="rviz_common::Tool">
+    <description>Select light ground XY.</description>
+  </class>
+</library>

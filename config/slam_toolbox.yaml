@@ -13,7 +13,7 @@ slam_toolbox:
     odom_frame: odom
     map_frame: map
     base_frame: base_link
-    scan_topic: /scan
+    scan_topic: /scan_slam
     use_map_saver: true
     mode: mapping #localization
 
@@ -32,7 +32,9 @@ slam_toolbox:
     min_laser_range: 0.12
     max_laser_range: 12.0
     minimum_time_interval: 0.2
-    transform_timeout: 0.2
+    # 2.6.10 stamps map->odom at scan time + this value. Cover the bounded
+    # camera/TF processing queue while retaining the original scan timestamps.
+    transform_timeout: 1.0
     tf_buffer_duration: 30.
     stack_size_to_use: 40000000 #// program needs a larger stack size to serialize large maps
     enable_interactive_mode: true

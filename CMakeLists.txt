@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.8)
 project(tony_slam)
 
 find_package(ament_cmake REQUIRED)
+find_package(ament_cmake_python REQUIRED)
+ament_python_install_package(tony_slam_traffic)
 find_package(gazebo_ros REQUIRED)
 find_package(gazebo_plugins REQUIRED)
 find_package(gazebo REQUIRED)
@@ -35,35 +37,72 @@ ament_target_dependencies(reset_safe_ekf_node robot_localization rclcpp rosgraph
 target_link_libraries(reset_safe_ekf_node Eigen3::Eigen ${ROBOT_LOCALIZATION_CORE})
 install(TARGETS reset_safe_ekf_node DESTINATION lib/${PROJECT_NAME})
 
+find_package(gazebo_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(rviz_common REQUIRED)
+find_package(rviz_default_plugins REQUIRED)
+find_package(rviz_rendering REQUIRED)
+find_package(pluginlib REQUIRED)
+find_package(Qt5 REQUIRED COMPONENTS Widgets)
+add_library(tony_traffic_test_panel SHARED src/traffic_test_panel.cpp)
+target_compile_features(tony_traffic_test_panel PRIVATE cxx_std_17)
+ament_target_dependencies(tony_traffic_test_panel rviz_common rviz_default_plugins
+  rviz_rendering pluginlib rclcpp std_msgs std_srvs)
+target_link_libraries(tony_traffic_test_panel Qt5::Widgets)
+pluginlib_export_plugin_description_file(rviz_common traffic_plugins.xml)
+install(TARGETS tony_traffic_test_panel LIBRARY DESTINATION lib)
+find_library(GAZEBO_GUI_LIBRARY gazebo_gui HINTS ${GAZEBO_LIBRARY_DIRS} REQUIRED)
+add_library(tony_traffic_gui_sync SHARED src/traffic_test_gui_sync.cpp)
+target_compile_features(tony_traffic_gui_sync PRIVATE cxx_std_17)
+target_include_directories(tony_traffic_gui_sync PRIVATE ${GAZEBO_INCLUDE_DIRS})
+target_link_directories(tony_traffic_gui_sync PRIVATE ${GAZEBO_LIBRARY_DIRS})
+ament_target_dependencies(tony_traffic_gui_sync rclcpp gazebo_msgs)
+target_link_libraries(tony_traffic_gui_sync ${GAZEBO_LIBRARIES} ${GAZEBO_GUI_LIBRARY} Qt5::Widgets)
+install(TARGETS tony_traffic_gui_sync LIBRARY DESTINATION lib)
+
 # Explicit lists keep local archives and unrelated files out of the package.
 install(DIRECTORY urdf meshes DESTINATION share/${PROJECT_NAME})
+install(DIRECTORY gazebo/traffic DESTINATION share/${PROJECT_NAME}/gazebo)
 install(FILES
   gazebo/course_world.sdf
   gazebo/drive_plugins.sdf
   gazebo/imu_sensor.sdf
   gazebo/laser_sensor.sdf
+  gazebo/front_camera.sdf
   DESTINATION share/${PROJECT_NAME}/gazebo)
 install(FILES
   config/course_scene.yaml
   config/ekf.yaml
   config/nav2_slam.yaml
   config/slam_toolbox.yaml
+  config/traffic.yaml
   DESTINATION share/${PROJECT_NAME}/config)
 install(FILES
   launch/gazebo_course.launch.py
   launch/rviz_collision_compare.launch.py
   launch/slam_navigation.launch.py
+  launch/traffic_test.launch.py
+  launch/traffic_test_stack.launch.py
   DESTINATION share/${PROJECT_NAME}/launch)
 install(FILES
   rviz/collision_compare_side_by_side.rviz
   rviz/slam_navigation.rviz
+  rviz/slam_raw_map.rviz
+  rviz/traffic_test.rviz
   DESTINATION share/${PROJECT_NAME}/rviz)
 install(PROGRAMS
   scripts/publish_zero_joint_states.py
   scripts/click_to_nav_goal.py
+  scripts/front_marker_detector.py
+  scripts/slam_scan_filter.py
+  scripts/traffic_supervisor.py
+  scripts/traffic_velocity_gate.py
+  scripts/traffic_test_scene.py
+  scripts/traffic_session_manager.py
   DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS
   scripts/generate_collision_urdf.py
+  scripts/generate_traffic_assets.py
   DESTINATION share/${PROJECT_NAME}/scripts)
 install(FILES model_manifest.json README.md DESTINATION share/${PROJECT_NAME})
 

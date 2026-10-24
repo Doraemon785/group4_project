@@ -1,5 +1,65 @@
 # Online SLAM navigation
 
+## Camera traffic test
+
+After building and sourcing the selected installation, run:
+
+```bash
+ROS_DOMAIN_ID=94 ROS_LOCALHOST_ONLY=1 ros2 launch tony_slam traffic_test.launch.py
+```
+
+Gazebo shows the original course and robot. The left RViz window shows costmaps,
+camera recognition and the **Traffic Test** panel; the right shows only the
+native slam_toolbox `/map`.
+
+- **复位整个测试**: restart the complete owned stack, restore the robot at
+  START, discard the old SLAM graph, costmaps, pending goals and traffic locks,
+  and restore test objects to their launch defaults (absent, red selected).
+  Both RViz windows close and reopen; the button becomes available after
+  fresh sensor/map data and an active Nav2 navigator are confirmed.
+  This differs from the Navigation 2 panel's lifecycle-only **Reset**.
+  Each run keeps its own log under `/tmp/tony_traffic_sessions/`.
+  With `initial_stop:=true`, full reset restores that initial STOP as well.
+
+- **Place STOP** / **Place Light**: click ground XY. Height stays 0.496 m so
+  the objects intersect the lidar plane and appear in the camera. STOP faces
+  the robot at placement time; select a point in the camera's forward view.
+- **STOP 标志存在**: show/hide the physical sign. Recognizing it stops the
+  robot; confirmed absence over 0.5 s of healthy images releases this lock.
+- **红绿球存在** and the color selector control the separate physical ball.
+  Recognizing red latches a stop. Hiding red does not release it; stable green
+  for 0.3 s does. Green does not release a concurrent STOP lock.
+- **Publish Point** / **Nav2 Goal** set a destination. The supervisor preserves
+  it across traffic waits and replans after release. A newer goal replaces the
+  old one; cancelling a goal prevents its later resumption.
+  For several points, use the Navigation 2 panel's **Nav Through Poses** mode;
+  both standard navigation actions pass through the same supervisor.
+
+Recognition uses actual RGB pixels with OpenCV, not fixture state. RGB-D/TF
+association masks only corresponding lidar returns from `/scan_slam`.
+slam_toolbox consumes that filtered topic; Nav2 obstacle layers retain raw
+`/scan`. The final velocity gate is the sole `/cmd_vel` publisher and fails to
+zero on stale perception, supervisor heartbeat or navigation commands.
+Configuration: `config/traffic.yaml`. Four functional nodes live in
+`tony_slam_traffic/`; the fifth scene controller and RViz/Gazebo UI plugins are
+test fixtures enabled only by `traffic_test.launch.py`.
+
+The scope is front-facing STOP artwork and solid red/green spheres. Unrelated
+rectangular boxes remain normal map obstacles. Occlusion and out-of-view
+objects are not equivalent to physical removal; keep test props visible in
+the camera as specified by the task.
+
+Run logic/vision checks with `python3 -m unittest discover -s tests -v`.
+For the real-sensor regression, first start a **fresh** test instance with
+`gui:=false rviz:=false initial_stop:=true`, then in another sourced terminal
+of the same ROS domain run `python3 tests/traffic_scenario_check.py`.
+It checks first-map filtering, both traffic locks, physical standstill,
+navigation resumption and velocity-topic ownership. Results/screenshots go
+to `/tmp/tony_traffic_checks/`, outside Git. The test moves the simulated robot.
+
+The full reset service is also available without RViz:
+`ros2 service call /traffic/test/reset std_srvs/srv/Trigger '{}'`.
+
 ROS 2 Humble / Gazebo Classic 11 robot simulation and Navigation2.
 The robot model, reviewed collision geometry, course scene, encoder odometry,
 IMU and reset-safe robot_localization EKF are packaged with this version.

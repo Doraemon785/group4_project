@@ -1,0 +1,30 @@
+front_marker_detector:
+  ros__parameters:
+    use_sim_time: true
+    min_area: 100
+    min_saturation: 95
+    min_value: 65
+slam_scan_filter:
+  ros__parameters:
+    use_sim_time: true
+    sync_tolerance: 0.06
+    pending_timeout: 0.4
+    depth_tolerance: 0.10
+    mask_margin_px: 4
+    front_half_angle: 0.65
+traffic_supervisor:
+  ros__parameters:
+    use_sim_time: true
+    stop_clear_seconds: 0.5
+    green_confirm_seconds: 0.3
+    vision_timeout: 0.8
+    scan_timeout: 1.2
+traffic_velocity_gate:
+  ros__parameters:
+    use_sim_time: true
+    command_timeout: 0.35
+    state_timeout: 0.35
+traffic_test_scene:
+  ros__parameters:
+    use_sim_time: true
+    marker_height: 0.496
