@@ -165,8 +165,29 @@ The default Gazebo master is `http://127.0.0.1:11349`.
 `gazebo/course_world.sdf` and `config/course_scene.yaml` describe the course.
 The START corridor is 0.710 m wide; image-derived wall height is 0.662 m.
 The robot starts near (-1.901803, 3.055563), facing west.
-`rviz_collision_compare.launch.py` compares original visuals with reviewed
-collision geometry. Geometry assets and their provenance remain in `urdf/`,
+`urdf/robot.urdf` is the single robot description: visuals, reviewed collision
+geometry, inertia and joints live together. Gazebo and the navigation footprint
+read its collision tags directly. `robot.srdf` remains the separate planning
+semantics and collision-pair policy; it does not define geometry.
+`rviz_collision_compare.launch.py` derives its collision-only comparison model
+in memory from the same URDF; no second collision URDF needs synchronization.
+The comparison uses suffixed TF names only for the temporary display copy.
+The chassis and wheel collisions retain their accepted dimensions and transforms.
+The fixed support has a lower cylindrical envelope and an upper box with its
+front face toward the arm (+X). The upper box follows the support/pan-tilt body;
+camera, lidar and the thin roof lip do not push that main front face forward.
+The roof lip is a separate thin box, and camera/lidar retain separate box/cylinder
+collisions. The fixed pan/tilt pieces are included in the support envelope. Main arm
+links use individual convex hulls, with two wrist-housing pieces, three drive-bar
+pieces and six pieces per finger to retain the gripping surfaces and opening.
+The robot has 32 collision shapes instead of the former 884.
+`scripts/simplify_robot_collisions.py` is an offline authoring tool using SciPy
+ConvexHull and preserved source meshes. It updates this same canonical URDF and
+its provenance manifests; it is never run automatically by Gazebo or the build.
+The source meshes remain for reproducibility; runtime uses only the selected
+primitive and simplified-mesh collision tags. Future movable pan/tilt or arm
+navigation requires revisiting the fixed envelope or joint-dependent footprint.
+Geometry assets and their provenance remain in `urdf/`,
 `meshes/` and `model_manifest.json`.
 
 ## Local records

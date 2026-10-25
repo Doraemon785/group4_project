@@ -7,12 +7,13 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from tony_slam_traffic.description import collision_preview
+from tony_slam_traffic.desktop import native_gui_environment
 
 
 def _setup(context):
     share = Path(get_package_share_directory('tony_slam'))
     visual_urdf = share / 'urdf' / 'robot.urdf'
-    collision_urdf = share / 'urdf' / 'robot_collision.urdf'
     default_rviz = share / 'rviz' / 'collision_compare_side_by_side.rviz'
     rviz_config = LaunchConfiguration('rviz_config').perform(context)
     if not rviz_config:
@@ -43,9 +44,7 @@ def _setup(context):
 
     freeze_at_zero(visual_root)
     visual_description = ET.tostring(visual_root, encoding='unicode')
-    collision_tree = ET.parse(collision_urdf)
-    collision_root = collision_tree.getroot()
-    freeze_at_zero(collision_root)
+    collision_root = collision_preview(visual_root)
     # RViz's collision mesh material is very dark and hides small parts against a
     # dark theme. Add render-only copies of every collision shape with semantic
     # colors; each copy uses the exact same origin and geometry as its collision.
@@ -109,7 +108,7 @@ def _setup(context):
         output='screen')
     rviz = Node(package='rviz2', executable='rviz2',
                 arguments=['-d', rviz_config],
-                additional_env={'GTK_PATH': '', 'GTK_MODULES': '', 'GTK_EXE_PREFIX': ''},
+                env=native_gui_environment(),
                 output='screen')
     return [visual_rsp, collision_rsp, visual_root_tf, collision_root_tf, rviz]
 

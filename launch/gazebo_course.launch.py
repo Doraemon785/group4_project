@@ -1,5 +1,4 @@
 """Load the course, robot colliders and optional simulation sensors."""
-from copy import deepcopy
 import hashlib
 from pathlib import Path
 import subprocess
@@ -19,14 +18,6 @@ from tony_slam_traffic.desktop import native_gui_environment
 def _prepare_scene(context):
     share = Path(get_package_share_directory('tony_slam'))
     robot = ET.parse(share / 'urdf' / 'robot.urdf').getroot()
-    colliders = ET.parse(share / 'urdf' / 'robot_collision.urdf').getroot()
-    collision_links = {link.get('name'): link for link in colliders.findall('link')}
-    for link in robot.findall('link'):
-        source = collision_links[link.get('name') + '_collision']
-        for collision in list(link.findall('collision')):
-            link.remove(collision)
-        for collision in source.findall('collision'):
-            link.append(deepcopy(collision))
 
     dynamic = IfCondition(LaunchConfiguration('dynamic')).evaluate(context)
     # Static initial-pose presentation: fixed-joint reduction retains massless

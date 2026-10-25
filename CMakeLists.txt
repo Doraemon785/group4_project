@@ -117,7 +117,7 @@ install(PROGRAMS
   scripts/signed_wheel_odometry.py
   DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS
-  scripts/generate_collision_urdf.py
+  scripts/simplify_robot_collisions.py
   scripts/generate_traffic_assets.py
   DESTINATION share/${PROJECT_NAME}/scripts)
 install(FILES model_manifest.json README.md DESTINATION share/${PROJECT_NAME})

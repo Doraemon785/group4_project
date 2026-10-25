@@ -19,8 +19,8 @@ def origin(element):
 def projected_footprint(share):
     """Joint zeros match gazebo_course's frozen arm. Fail on unsupported assets."""
     share = Path(share)
-    robot = ET.parse(share/'urdf/robot_collision.urdf').getroot()
-    transforms = {'base_link_collision': np.eye(4)}
+    robot = ET.parse(share/'urdf/robot.urdf').getroot()
+    transforms = {'base_link': np.eye(4)}
     remaining = list(robot.findall('joint'))
     while remaining:
         pending = []

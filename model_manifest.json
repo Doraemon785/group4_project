@@ -3,7 +3,7 @@
   "source_policy_sha256": "a57ddf1ac812aeaf9aa4f13c8d969e08ca91d0f9518f1c22d2845d38181b7589",
   "planning_frame": "odom",
   "measured_virtual_joint": "observed_base",
-  "collisions": 925,
+  "collisions": 32,
   "native_kinematics_sha256": "483dcd12d94abd9db3d2fbb19518c4bfa5b6902c9ad8aca7181004cf71c6f711",
   "existing_support_adjustments": [
     {
@@ -44,8 +44,8 @@
   "source_model_sha256": "178035601da330c14baa63e9f71d938f916e0bbbfe167c041322e08d506a3ef2",
   "source_collision_policy": "robot124/collision_model/collision_policy.json",
   "source_kinematics": "robot124/isaac_course_adaptive/kinematics.json",
-  "resource_count": 935,
-  "packaged_urdf_sha256": "cd314ae3b690e02eebf28cf133ac871ec44c3c31c7ff73ca8e25409167ea7f03",
+  "resource_count": 957,
+  "packaged_urdf_sha256": "fb2a98b434be27c2993595263a5ef430feb812621cbd86a926158ff415614d5e",
   "packaged_srdf_sha256": "a403e78a10bee2ecbd1f4651010cde9fe436548672bf2d64086ad0638331fdc4",
   "resource_sha256": {
     "robot_snapshot/opt/ros/humble/share/irobot_create_description/meshes/body_visual.dae": "8a769b51aeac9489613f8aa7ebd89358681d145abcd7bfca1e4fe45c5df6cabf",
@@ -982,6 +982,30 @@
     "collision_model/assets/camera_link/convex_022.stl": "73d6a4b9ef4db84209430d2ec8d1cc62133ae59476bfda243acd3da6c9cc966a",
     "collision_model/assets/camera_link/convex_023.stl": "3e7c851d56ff4ef89b1d1a879ca697e4e8c3931170c31906b626e048022abcb1",
     "collision_model/assets/camera_link/convex_024.stl": "e04e14d63c2d6d42adf124b34908539d85b15099bc6e2e73888ad63707e7eec5",
-    "collision_model/assets/camera_link/convex_025.stl": "07709c879c5babe7894c54e07145946e65f52596f54bd669416e469ce2b6ff20"
-  }
+    "collision_model/assets/camera_link/convex_025.stl": "07709c879c5babe7894c54e07145946e65f52596f54bd669416e469ce2b6ff20",
+    "collision_model/simplified/px100__base_link_hull.stl": "3846a2f36c3328abdb333a3368cd16e63449e426c8affe3b97b4af229bed6df4",
+    "collision_model/simplified/px100__forearm_link_hull.stl": "8de9f0a5ad99a3be4526f0e2455dd7428713a43bcaf4f4c1da291bee2c5b2193",
+    "collision_model/simplified/px100__gripper_bar_link_section_0.stl": "faf6bf4f59a5fdd827456a483bc9370414c22e900bd304c124583bb0323db65c",
+    "collision_model/simplified/px100__gripper_bar_link_section_1.stl": "b0cfe7e560d661fa9e9e2143617a74312b000fb95d53f8bda9c6aa375e1ff801",
+    "collision_model/simplified/px100__gripper_bar_link_section_2.stl": "76efd52210aedb830bcd157665f49d17154f6c6ee80bf856e51bf179c188b565",
+    "collision_model/simplified/px100__gripper_link_section_0.stl": "16f52933da1296cdb33b25f0ae4ac7cc4f855c43f9f843c6c27f06bb2117ac7d",
+    "collision_model/simplified/px100__gripper_link_section_1.stl": "e6f5c2e129ea37ec6b493d0e4a4c4e8ff806ae768ad2b553acbf2c4baf816f89",
+    "collision_model/simplified/px100__gripper_prop_link_hull.stl": "efffc65b2e8da7220e8c972e99cd92ed8bcb36a453982b406528c9d69d28978e",
+    "collision_model/simplified/px100__left_finger_link_section_0.stl": "8cb928f49cd884717ba03f3faf14487617f4093c34c8a32017264800fe61654f",
+    "collision_model/simplified/px100__left_finger_link_section_1.stl": "f6c121922ce06339f5e95dcdbdec51ed6252b352f70d5cd8016eb72f5bd0ac83",
+    "collision_model/simplified/px100__left_finger_link_section_2.stl": "5b4bfe32656713f69023efcd8dc82bc3f4eea5396743770fce3b42a7881104e0",
+    "collision_model/simplified/px100__left_finger_link_section_3.stl": "5757554ba898d744f9c96f3be57f1d80a84449fdbadaa0b31f864de36ae44dc8",
+    "collision_model/simplified/px100__left_finger_link_section_4.stl": "6b34bfb7c92ae09f5fe6ffb00339f609def23b97ac1803cabbd3ca1c1c6a9354",
+    "collision_model/simplified/px100__left_finger_link_section_5.stl": "56e5de5ef0a7ee1fecac6873125bfd39f3795cb35e5c2cd5cbf4d37a9470c445",
+    "collision_model/simplified/px100__right_finger_link_section_0.stl": "944278354a8c9be03bd738e312d6c99cfedc526a27fa227204a078d2ce9eb1c4",
+    "collision_model/simplified/px100__right_finger_link_section_1.stl": "78ee0789f30565d6b2f2a59a1fcc97c5b1445800c9bb69e882cc46da8ee2b7ff",
+    "collision_model/simplified/px100__right_finger_link_section_2.stl": "22cef18d01440c51b83e102dd2ecfbe66e81303ee6e32d39a023e5a23e814e53",
+    "collision_model/simplified/px100__right_finger_link_section_3.stl": "33d24e04943a50f42bbf7af2613931c53fe19709a25f6e476f9f6218efd60435",
+    "collision_model/simplified/px100__right_finger_link_section_4.stl": "89155c4740b49ae2ae53c0715ce4f1f54bb047c783498e241a8951e24a48c242",
+    "collision_model/simplified/px100__right_finger_link_section_5.stl": "6538c83b4cbc39ae3fb4d58ff67ab3824b8c4ab07624e8411161e21b3e370e0c",
+    "collision_model/simplified/px100__shoulder_link_hull.stl": "7d8185047d75f442e21c6ff86c5ca25f1dd9ade989f45afab63d91f327beef1a",
+    "collision_model/simplified/px100__upper_arm_link_hull.stl": "5c792d5c225d2849e1fde7018c89fec048fa81db8c07de78863e61f6a697c64c"
+  },
+  "source_collisions": 925,
+  "collision_geometry_note": "Single canonical URDF; primitive support/sensor envelopes and per-link convex arm/finger sections. Preserved source assets are unchanged."
 }
