@@ -1,0 +1,43 @@
+/px100/controller_manager:
+  ros__parameters:
+    update_rate: 250
+    joint_state_broadcaster: {type: joint_state_broadcaster/JointStateBroadcaster}
+    arm_controller: {type: joint_trajectory_controller/JointTrajectoryController}
+    left_gripper: {type: effort_controllers/GripperActionController}
+    right_gripper: {type: effort_controllers/GripperActionController}
+/px100/joint_state_broadcaster:
+  ros__parameters:
+    joints: [waist, shoulder, elbow, wrist_angle, left_finger, right_finger]
+    interfaces: [position, velocity, effort]
+/px100/arm_controller:
+  ros__parameters:
+    joints: [waist, shoulder, elbow, wrist_angle]
+    command_interfaces: [position]
+    state_interfaces: [position, velocity]
+    allow_nonzero_velocity_at_trajectory_end: false
+    state_publish_rate: 50.0
+    action_monitor_rate: 20.0
+    constraints:
+      goal_time: 3.0
+      waist: {trajectory: 0.15, goal: 0.015}
+      shoulder: {trajectory: 0.15, goal: 0.015}
+      elbow: {trajectory: 0.15, goal: 0.015}
+      wrist_angle: {trajectory: 0.15, goal: 0.015}
+/px100/left_gripper:
+  ros__parameters:
+    joint: left_finger
+    gains: {left_finger: {p: 1000.0, i: 0.0, d: 5.0, i_clamp: 0.0}}
+    goal_tolerance: 0.0005
+    max_effort: 1.0
+    allow_stalling: true
+    stall_timeout: 0.5
+    stall_velocity_threshold: 0.005
+/px100/right_gripper:
+  ros__parameters:
+    joint: right_finger
+    gains: {right_finger: {p: 1000.0, i: 0.0, d: 5.0, i_clamp: 0.0}}
+    goal_tolerance: 0.0005
+    max_effort: 1.0
+    allow_stalling: true
+    stall_timeout: 0.5
+    stall_velocity_threshold: 0.005

@@ -94,6 +94,7 @@ install(FILES
   DESTINATION share/${PROJECT_NAME}/gazebo)
 install(FILES
   config/course_scene.yaml
+  config/pick_demo.yaml
   config/ekf.yaml
   config/nav2_slam.yaml
   config/slam_toolbox.yaml
@@ -106,6 +107,7 @@ install(FILES
 install(FILES
   launch/gazebo_course.launch.py
   launch/arm_moveit_demo.launch.py
+  launch/gazebo_pick_demo.launch.py
   launch/rviz_collision_compare.launch.py
   launch/slam_navigation.launch.py
   launch/traffic_test.launch.py
@@ -123,6 +125,7 @@ install(FILES
   DESTINATION share/${PROJECT_NAME}/rviz)
 install(PROGRAMS
   scripts/publish_zero_joint_states.py
+  scripts/gazebo_pick_task.py
   scripts/click_to_nav_goal.py
   scripts/front_marker_detector.py
   scripts/slam_scan_filter.py

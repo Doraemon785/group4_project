@@ -1,5 +1,38 @@
 # Online SLAM navigation
 
+## Gazebo: fixed-base pick and hold
+
+完整的中文配置、启动/复位说明、控制接口和验收标准见
+[Gazebo 机械臂夹取仿真 README](Docs/gazebo_pick/README.md)。该文档随源码版本保存。
+
+Build and source the workspace, then run:
+
+```bash
+ros2 launch tony_slam gazebo_pick_demo.launch.py
+```
+
+This creates only the fixed robot, a static 150 × 200 × 220 mm support box,
+a free 30 mm / 10 g cube, and the ground/light. The chassis is locked to the
+world; only the arm and two fingers move. It uses local ROS domain 203 and
+Gazebo master `http://127.0.0.1:11385`, separately from navigation and Mock.
+Gazebo 11 and `ros-humble-gazebo-ros2-control` are required.
+
+The task automatically opens, approaches, closes with bounded finger effort,
+then lifts and holds. Joint recipes and dimensions are in `config/pick_demo.yaml`.
+MoveIt plans the arm; GazeboSystem position PID applies arm torques, and two
+standard effort GripperActionControllers drive the physical fingers. Cube mass,
+gravity, contacts and friction remain active. The attached cube in MoveIt's
+planning scene is collision bookkeeping only; no Gazebo weld/attachment plugin
+or object pose-setting service carries the cube.
+
+`gui:=false` runs without the window. `auto_pick:=false` waits for
+`/pick_demo/start` (`std_srvs/srv/Trigger`) before starting. Restart this isolated
+launch to restore the initial physical scene; the start service is single-run.
+Results are written to `/tmp/tony_pick_result.json` (`report_file:=...` overrides
+it), and `/pick_demo/status` reports the stage. A successful result requires
+physical contact on both fingers, cube lift above 35 mm, five simulated seconds
+of sustained hold, and a stationary fixed base. The final grip remains active.
+
 ## Arm Mock: MoveIt 2 and ros2_control
 
 Build in this workspace on `main`, then source the installation printed by the
