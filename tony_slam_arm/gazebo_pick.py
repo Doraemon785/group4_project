@@ -3,10 +3,19 @@ import xml.etree.ElementTree as ET
 from .description import ARM_JOINTS, mock_descriptions
 
 
-def pick_descriptions(urdf_text, srdf_text, config, controllers_file):
+def pick_descriptions(urdf_text, srdf_text, config, controllers_file, mobile=False):
     descriptions=mock_descriptions(urdf_text,srdf_text,config['initial'])
     robot=ET.fromstring(descriptions['robot_description'])
     robot.remove(robot.find('ros2_control'))
+    if mobile:
+        canonical=ET.fromstring(urdf_text)
+        for name in ('left_wheel_joint', 'right_wheel_joint'):
+            robot.remove(robot.find(f"joint[@name='{name}']"))
+            robot.append(canonical.find(f"joint[@name='{name}']"))
+        semantic=ET.fromstring(descriptions['robot_description_semantic'])
+        for item in list(semantic.findall('virtual_joint')): semantic.remove(item)
+        # Plan arm motion in the measured base frame while the mobile base is stopped.
+        descriptions['robot_description_semantic']=ET.tostring(semantic,encoding='unicode')
     # Two real effort-controlled fingers; no kinematic SetPosition mimic shortcut.
     right=robot.find("joint[@name='right_finger']")
     right.remove(right.find('mimic'))
@@ -20,6 +29,9 @@ def pick_descriptions(urdf_text, srdf_text, config, controllers_file):
         ET.SubElement(joint,'command_interface',name='position_pid' if is_arm else 'effort')
         if is_arm:
             kp,kd={'waist':(100.,1.),'shoulder':(200.,2.),'elbow':(100.,1.),'wrist_angle':(50.,.5)}[name]
+            # The mobile chassis cannot absorb the fixed-demo derivative chatter.
+            # Keep gravity stiffness but use a lower derivative gain at 1 kHz.
+            if mobile:kd*=.1
             for key,value in {'pos_kp':kp,'pos_ki':0.,'pos_kd':kd,
                               'pos_max_integral_error':0.,'pos_min_integral_error':0.}.items():
                 ET.SubElement(joint,'param',name=key).text=str(value)
@@ -37,12 +49,13 @@ def pick_descriptions(urdf_text, srdf_text, config, controllers_file):
     return descriptions
 
 
-def finish_sdf(model, config):
+def finish_sdf(model, config, fixed_base=True):
     """Fix only the chassis to the world; add ordinary contact sensors/surfaces."""
     model.set('name','pick_robot')
     ET.SubElement(model,'pose').text=f"0 0 {config['robot_base_z']} 0 0 0"
-    fixed=ET.SubElement(model,'joint',name='chassis_world_lock',type='fixed')
-    ET.SubElement(fixed,'parent').text='world';ET.SubElement(fixed,'child').text='base_link'
+    if fixed_base:
+        fixed=ET.SubElement(model,'joint',name='chassis_world_lock',type='fixed')
+        ET.SubElement(fixed,'parent').text='world';ET.SubElement(fixed,'child').text='base_link'
     for side in ['left','right']:
         link=model.find(f"link[@name='px100/{side}_finger_link']")
         if link is None:raise ValueError('Gazebo conversion removed a finger link')
@@ -108,5 +121,5 @@ def world_tree(config):
         return model
     box('ground',[0,0,-.01],[2,2,.02],True,'0.65 0.68 0.7 1')
     box('support_box',config['box']['center'],config['box']['size'],True,'0.45 0.3 0.15 1')
-    cube=config['cube'];box('pick_cube',cube['center'],[cube['side']]*3,False,'0.95 0.22 0.05 1',cube['mass'])
+    cube=config['cube'];box('pick_cube',cube['center'],[cube['side']]*3,False,cube.get('color','1 0.85 0 1'),cube['mass'])
     return sdf

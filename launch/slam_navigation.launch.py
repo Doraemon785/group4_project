@@ -16,7 +16,7 @@ def setup(_context):
     share = Path(get_package_share_directory('tony_slam'))
     nav = Path(get_package_share_directory('nav2_bringup'))
     mapping = Path(get_package_share_directory('slam_toolbox'))
-    rviz_env = native_gui_environment()
+    rviz_env = native_gui_environment(_context.environment)
 
     def include(path, arguments):
         return IncludeLaunchDescription(
@@ -26,6 +26,8 @@ def setup(_context):
     return [
         include(share / 'launch/gazebo_course.launch.py', {
             'dynamic': 'true', 'enable_imu': 'true',
+            'mobile_arm': LaunchConfiguration('mobile_arm'),
+            **{key:LaunchConfiguration(key) for key in ['robot_x','robot_y','robot_yaw']},
             'gui': LaunchConfiguration('gui'), 'show_collisions': 'false',
             'gazebo_master_uri': LaunchConfiguration('gazebo_master_uri'),
             'traffic_test': LaunchConfiguration('traffic_test'),
@@ -53,7 +55,8 @@ def setup(_context):
             'use_composition': 'False',
         })]),
         *[Node(package='tony_slam', executable=name+'.py',
-               parameters=[str(share / 'config/traffic.yaml')], output='screen')
+               parameters=[str(share / 'config/traffic.yaml'),
+                           {'course_control':ParameterValue(LaunchConfiguration('mobile_arm'),value_type=bool)}], output='screen')
           for name in ['front_marker_detector','slam_scan_filter','traffic_supervisor','traffic_velocity_gate']],
         Node(package='tony_slam', executable='traffic_test_scene.py',
              parameters=[str(share/'config/traffic.yaml'),
@@ -77,6 +80,10 @@ def setup(_context):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('gui', default_value='true'),
+        DeclareLaunchArgument('mobile_arm', default_value='false'),
+        DeclareLaunchArgument('robot_x',default_value='-1.901803'),
+        DeclareLaunchArgument('robot_y',default_value='3.055563'),
+        DeclareLaunchArgument('robot_yaw',default_value='3.141593'),
         DeclareLaunchArgument('rviz', default_value='true'),
         DeclareLaunchArgument('traffic_test', default_value='false'),
         DeclareLaunchArgument('initial_stop', default_value='false'),

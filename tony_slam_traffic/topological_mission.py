@@ -223,9 +223,6 @@ class TopologicalMission(Node):
     def scan_points(self, scan):
         if scan is None:
             raise ValueError('Waiting for current laser scan')
-        age=(self.get_clock().now()-Time.from_msg(scan.header.stamp)).nanoseconds/1e9
-        if not 0 <= age < .8:
-            raise ValueError('Laser scan is stale')
         # Latest sensor timestamps can lead the EKF TF by a few milliseconds.
         # Select a still-fresh earlier acquisition, never substitute latest TF
         # for the scan's acquisition time or classify it as geometry failure.

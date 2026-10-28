@@ -1,7 +1,7 @@
 # Fixed scene, metres / radians / kg. Joint recipes are authored for this geometry.
 robot_base_z: -0.0022
 box: {center: [0.35, 0.0, 0.11], size: [0.15, 0.20, 0.22]}
-cube: {center: [0.30, 0.0, 0.235], side: 0.03, mass: 0.01, friction: 1.2}
+cube: {center: [0.30, 0.0, 0.235], side: 0.03, mass: 0.01, friction: 1.2, color: '1 0.85 0 1'}
 initial: {waist: 0.0, shoulder: 0.4, elbow: -0.4, wrist_angle: 0.0, left_finger: 0.037}
 arm_targets:
   pregrasp: [0.0, -0.176262964, 1.22919612, -1.05293316]

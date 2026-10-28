@@ -382,3 +382,5 @@ covariances and restores the speed sign from consecutive encoder displacement
 projected onto the encoder heading. The plugin publishes `/wheel/odometry_raw`;
 EKF still consumes `/wheel/odometry`. No simulator truth or commanded velocity
 is used to infer motion. This is required for closed-loop smoothing and backup.
+
+完整课程整合说明与当前验证状态：[Docs/full_course/README.md](Docs/full_course/README.md)。

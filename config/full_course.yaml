@@ -1,0 +1,26 @@
+# Robot policy: no Gazebo world poses or course dimensions.
+perception:
+  min_obstacle_height: 0.04
+  max_obstacle_height: 0.35
+  max_depth: 10.0
+  laser_min_range: 0.20
+  pixel_stride: 3
+  cube_side: 0.03
+  box_size: [0.15, 0.20, 0.22]
+  yellow_hsv_lower: [20, 100, 70]
+  yellow_hsv_upper: [38, 255, 255]
+mission:
+  station_search_range: 1.6
+  docking_cube_distance: 0.30
+  docking_speed: 0.045
+  docking_yaw_speed: 0.20
+  docking_tolerance: 0.008
+  parking_wait: 2.0
+  operation_timeout: 120.0
+manipulation:
+  carry_joints: [0.0, -0.3, 1.5, -1.2]
+  open: 0.037
+  squeeze: 0.0215
+  max_effort: 1.0
+  lift: 0.05
+  velocity_scaling: 0.12

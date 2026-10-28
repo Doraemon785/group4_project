@@ -1,5 +1,6 @@
 """Load the course, robot colliders and optional simulation sensors."""
 import hashlib
+import yaml
 from pathlib import Path
 import subprocess
 import tempfile
@@ -20,6 +21,8 @@ def _prepare_scene(context):
     robot = ET.parse(share / 'urdf' / 'robot.urdf').getroot()
 
     dynamic = IfCondition(LaunchConfiguration('dynamic')).evaluate(context)
+    mobile_arm = IfCondition(LaunchConfiguration('mobile_arm')).evaluate(context)
+    arm_nodes = []
     # Static initial-pose presentation: fixed-joint reduction retains massless
     # sensor visuals. Repository joint types remain movable for later control.
     for joint in robot.findall('joint'):
@@ -32,6 +35,37 @@ def _prepare_scene(context):
     gazebo = ET.SubElement(robot, 'gazebo')
     ET.SubElement(gazebo, 'static').text = 'false' if dynamic else 'true'
     # RViz resolves package:// mesh URIs; Gazebo's SDF converter needs real paths.
+    if mobile_arm:
+        if not dynamic: raise ValueError('mobile_arm requires a dynamic base')
+        from tony_slam_arm.gazebo_pick import pick_descriptions
+        config=yaml.safe_load((share/'config/pick_demo.yaml').read_text())
+        carry=yaml.safe_load((share/'config/full_course.yaml').read_text())['manipulation']['carry_joints']
+        config['initial'].update(zip(['waist','shoulder','elbow','wrist_angle'],carry))
+        controls=yaml.safe_load((share/'config/moveit/gazebo_pick_controllers.yaml').read_text())
+        controls['/px100/controller_manager']['ros__parameters']['update_rate']=1000
+        controls['/px100/joint_state_broadcaster']['ros__parameters']['update_rate']=100
+        control_file=Path(tempfile.mkdtemp(prefix='tony_course_control_'))/'controllers.yaml'
+        control_file.write_text(yaml.safe_dump(controls))
+        descriptions=pick_descriptions((share/'urdf/robot.urdf').read_text(),
+            (share/'urdf/robot.srdf').read_text(),config,
+            control_file,mobile=True)
+        robot=ET.fromstring(descriptions['robot_description'])
+        from launch_ros.parameter_descriptions import ParameterValue
+        load=lambda f:yaml.safe_load((share/'config/moveit'/f).read_text())
+        controllers=load('moveit_controllers.yaml')
+        controllers['moveit_simple_controller_manager']['controller_names']=['px100/arm_controller']
+        arm_nodes=[Node(package='controller_manager',executable='spawner',
+            arguments=['joint_state_broadcaster','arm_controller','left_gripper','right_gripper',
+                       '-c','/px100/controller_manager','--controller-manager-timeout','90']),
+            Node(package='moveit_ros_move_group',executable='move_group',parameters=[
+                {'robot_description':ParameterValue(descriptions['robot_description'],value_type=str),
+                 'robot_description_semantic':ParameterValue(descriptions['robot_description_semantic'],value_type=str),
+                 'robot_description_kinematics':load('kinematics.yaml'),
+                 'robot_description_planning':load('joint_limits.yaml'),
+                 'planning_pipelines':['ompl'],'default_planning_pipeline':'ompl',
+                 'ompl':load('ompl_planning.yaml')},controllers,load('trajectory_execution.yaml'),
+                {'use_sim_time':True,'trajectory_execution.allowed_start_tolerance':.03}],
+                remappings=[('joint_states','/robot_joint_states')],output='screen')]
     # Preserve the ROS description before rewriting meshes for Gazebo.
     robot_ros_description = ET.tostring(robot, encoding='unicode')
     for mesh in robot.iter('mesh'):
@@ -61,6 +95,9 @@ def _prepare_scene(context):
         after = len(model.findall(f'link/{tag}'))
         if before != after:
             raise RuntimeError(f'Gazebo dropped {tag} geometry: {before} -> {after}')
+    if mobile_arm:
+        from tony_slam_arm.gazebo_pick import finish_sdf
+        finish_sdf(model,config,fixed_base=False)
     model.set('name', 'tony_slam_robot')
     imu_enabled = IfCondition(LaunchConfiguration('enable_imu')).evaluate(context)
     imu_tf = []
@@ -90,8 +127,16 @@ def _prepare_scene(context):
                 plugin.set('filename', str(Path(get_package_prefix('tony_slam')) / 'lib' / plugin.get('filename')))
             model.append(plugin)
         laser = ET.parse(share / 'gazebo' / 'laser_sensor.sdf').getroot().find('sensor')
+        if mobile_arm:
+            # Exclude simulated near returns inside the body envelope. The RGB-D
+            # source remains responsible for frontal obstacles below scan height.
+            laser.find('ray/range/min').text=str(yaml.safe_load(
+                (share/'config/full_course.yaml').read_text())['perception']['laser_min_range'])
         model.find("link[@name='base_link']").append(laser)
         camera = ET.parse(share / 'gazebo/front_camera.sdf').getroot().find('sensor')
+        if mobile_arm:
+            camera.find('camera/image/width').text='320'
+            camera.find('camera/image/height').text='240'
         model.find("link[@name='base_link']").append(camera)
         # Low caster sliding friction approximates a passive rolling ball.
         for collision in model.findall('link/collision'):
@@ -102,6 +147,7 @@ def _prepare_scene(context):
                 ET.SubElement(ode, 'mu2').text = '0.01'
         imu_tf = [Node(package='robot_state_publisher', executable='robot_state_publisher',
                        parameters=[{'use_sim_time': True, 'robot_description': robot_ros_description}],
+                       remappings=[('joint_states','/robot_joint_states')] if mobile_arm else [],
                        output='screen'),
                   Node(package='tony_slam',executable='signed_wheel_odometry.py',
                        parameters=[{'use_sim_time':True}],output='screen')]
@@ -135,6 +181,21 @@ def _prepare_scene(context):
     if world.find("model[@name='tony_slam_robot']") is not None:
         raise ValueError('The source world already contains tony_slam_robot')
     world.append(model)
+    if mobile_arm:
+        from tony_slam_arm.course_scene import add_workstations
+        add_workstations(world,scale)
+        # Keep sensor acquisition ahead of physics on software-rendered laptops.
+        rate=world.find('physics/real_time_update_rate')
+        if rate is None:rate=ET.SubElement(world.find('physics'),'real_time_update_rate')
+        rate.text='500'
+        solver=world.find('physics/ode/solver')
+        if solver is None:
+            ode=world.find('physics/ode')
+            if ode is None: ode=ET.SubElement(world.find('physics'),'ode')
+            solver=ET.SubElement(ode,'solver')
+        ET.SubElement(solver,'iters').text='100'
+        arm_nodes.append(Node(package='tony_slam',executable='course_robot_state.py',
+            parameters=[{'use_sim_time':True}],output='screen'))
     traffic_test = IfCondition(LaunchConfiguration('traffic_test')).evaluate(context)
     if traffic_test:
         plugin = ET.SubElement(world, 'plugin', {
@@ -166,7 +227,7 @@ def _prepare_scene(context):
     # from one world with poses from another, including server-side cameras.
     env['IGN_PARTITION'] = 'tony_slam_'+hashlib.sha256(
         env['GAZEBO_MASTER_URI'].encode()).hexdigest()[:12]
-    process_env = native_gui_environment()
+    process_env = native_gui_environment(context.environment)
     process_env.update(env)
     # gazebo_ros_init supplies the ROS context and /clock for sensor and EKF.
     # The native presentation branch remains available with enable_imu=false.
@@ -175,7 +236,7 @@ def _prepare_scene(context):
         server += ['-s', 'libgazebo_ros_init.so']
     if traffic_test:
         server += ['-s', 'libgazebo_ros_factory.so']
-    return imu_tf + [
+    return imu_tf + arm_nodes + [
         LogInfo(msg=f'Robot at START: {pose.text}; reviewed colliders retained. Runtime scene: {world_path}'),
         LogInfo(msg=f"Gazebo transport: {env['GAZEBO_MASTER_URI']}; Ignition partition: {env['IGN_PARTITION']}"),
         ExecuteProcess(cmd=server, env=process_env, output='screen'),
@@ -201,6 +262,7 @@ def generate_launch_description():
         DeclareLaunchArgument('gui', default_value='true'),
         DeclareLaunchArgument('enable_imu', default_value='false'),
         DeclareLaunchArgument('dynamic', default_value='false'),
+        DeclareLaunchArgument('mobile_arm', default_value='false'),
         DeclareLaunchArgument('traffic_test', default_value='false'),
         DeclareLaunchArgument('initial_stop', default_value='false'),
         DeclareLaunchArgument('scene_scale_x', default_value='1.0'),

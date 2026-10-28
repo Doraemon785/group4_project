@@ -95,6 +95,7 @@ install(FILES
 install(FILES
   config/course_scene.yaml
   config/pick_demo.yaml
+  config/full_course.yaml
   config/ekf.yaml
   config/nav2_slam.yaml
   config/slam_toolbox.yaml
@@ -108,6 +109,8 @@ install(FILES
   launch/gazebo_course.launch.py
   launch/arm_moveit_demo.launch.py
   launch/gazebo_pick_demo.launch.py
+  launch/full_course.launch.py
+  launch/full_course_test.launch.py
   launch/rviz_collision_compare.launch.py
   launch/slam_navigation.launch.py
   launch/traffic_test.launch.py
@@ -126,6 +129,10 @@ install(FILES
 install(PROGRAMS
   scripts/publish_zero_joint_states.py
   scripts/gazebo_pick_task.py
+  scripts/course_robot_state.py
+  scripts/course_rgbd.py
+  scripts/course_manipulation.py
+  scripts/full_course_mission.py
   scripts/click_to_nav_goal.py
   scripts/front_marker_detector.py
   scripts/slam_scan_filter.py

@@ -1,6 +1,6 @@
 <sdf version="1.7">
   <plugin name="wheel_drive" filename="libtony_reset_safe_diff_drive.so">
-    <ros><remapping>odom:=/wheel/odometry_raw</remapping></ros>
+    <ros><namespace>/</namespace><remapping>cmd_vel:=/cmd_vel</remapping><remapping>odom:=/wheel/odometry_raw</remapping></ros>
     <update_rate>50</update_rate><left_joint>left_wheel_joint</left_joint><right_joint>right_wheel_joint</right_joint>
     <wheel_separation>0.233</wheel_separation><wheel_diameter>0.0715</wheel_diameter>
     <max_wheel_torque>2</max_wheel_torque><max_wheel_acceleration>0.3</max_wheel_acceleration>
@@ -9,6 +9,7 @@
     <covariance_x>0.0004</covariance_x><covariance_y>0.0004</covariance_y><covariance_yaw>0.001</covariance_yaw>
   </plugin>
   <plugin name="wheel_joint_states" filename="libgazebo_ros_joint_state_publisher.so">
+    <ros><namespace>/</namespace><remapping>joint_states:=/joint_states</remapping></ros>
     <update_rate>50</update_rate><joint_name>left_wheel_joint</joint_name><joint_name>right_wheel_joint</joint_name>
   </plugin>
 </sdf>

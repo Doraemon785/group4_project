@@ -1,5 +1,6 @@
 import cv2
 import numpy as np
+from collections import deque
 from cv_bridge import CvBridge
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
@@ -17,6 +18,9 @@ class FrontMarkerDetector(Node):
         for key, value in {'min_area': 100, 'min_saturation': 95, 'min_value': 65}.items():
             self.declare_parameter(key, value)
         self.bridge = CvBridge()
+        self.declare_parameter('course_control',False)
+        self.depths=deque(maxlen=10)
+        self.create_subscription(Image,'/camera/depth/image_raw',lambda m:self.depths.append(m),qos_profile_sensor_data)
         self.mask_pub = self.create_publisher(Image, '/perception/marker_mask', 5)
         self.image_pub = self.create_publisher(Image, '/perception/markers/image', 5)
         self.events = self.create_publisher(String, '/perception/markers', 5)
@@ -28,6 +32,15 @@ class FrontMarkerDetector(Node):
             labels, found = detect_markers(bgr, **{p: self.get_parameter(p).value
                 for p in ['min_area', 'min_saturation', 'min_value']})
             healthy = bool(np.std(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)) > 3)
+            if not healthy and self.get_parameter('course_control').value and self.depths:
+                # A close, untextured course wall legitimately fills the image.
+                # Require an independent fresh depth return before accepting it.
+                stamp=stamp_seconds(message.header.stamp)
+                depth=min(self.depths,key=lambda m:abs(stamp_seconds(m.header.stamp)-stamp))
+                if abs(stamp_seconds(depth.header.stamp)-stamp)<.12:
+                    values=self.bridge.imgmsg_to_cv2(depth,'passthrough')
+                    if depth.encoding=='16UC1':values=values*.001
+                    healthy=bool(np.mean(np.isfinite(values)&(values>.09)&(values<3.5))>.8)
             mask = self.bridge.cv2_to_imgmsg(labels, 'mono8')
             mask.header = message.header
             self.mask_pub.publish(mask)

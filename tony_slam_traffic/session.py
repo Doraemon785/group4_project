@@ -40,6 +40,14 @@ class TrafficSessionManager(Node):
                                   ('scenario_enabled', True), ('autostart_mission', False)]:
                 value = self.declare_parameter(name, default).value
                 self.arguments[name] = str(value).lower() if isinstance(value, bool) else str(value)
+        if self.declare_parameter('full_course', False).value:
+            if not self.topology:
+                raise ValueError('Full course requires topology supervision')
+            self.stack_launch = 'full_course.launch.py'
+            self.arguments.pop('initial_stop', None)
+            self.arguments['events'] = self.arguments.pop('scenario_enabled')
+            self.arguments['autostart'] = self.arguments.pop('autostart_mission')
+            self.arguments['domain_id'] = os.environ.get('ROS_DOMAIN_ID', '205')
         key = (os.environ.get('ROS_DOMAIN_ID', '0') + self.arguments['gazebo_master_uri']).encode()
         self.owner_lock = open('/tmp/tony_traffic_owner_' + hashlib.sha256(key).hexdigest()[:16] + '.lock', 'a')
         try:

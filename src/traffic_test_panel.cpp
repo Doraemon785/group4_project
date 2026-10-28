@@ -2,6 +2,8 @@
 #include <QComboBox>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonArray>
+#include <QStringList>
 #include <QLabel>
 #include <QDockWidget>
 #include <QMainWindow>
@@ -76,6 +78,7 @@ public:
     toolbar->addLayout(actions);
     mission_ = new QLabel;mission_->setWordWrap(true);layout->addWidget(mission_);
     scenario_ = new QLabel;scenario_->setWordWrap(true);layout->addWidget(scenario_);
+    course_ = new QLabel;course_->setWordWrap(true);course_->hide();layout->addWidget(course_);
     stop_ = new QCheckBox(QString::fromUtf8("STOP 标志存在"));
     light_ = new QCheckBox(QString::fromUtf8("红绿球存在"));
     color_ = new QComboBox; color_->addItems({QString::fromUtf8("红球"), QString::fromUtf8("绿球")});
@@ -138,6 +141,22 @@ public:
     start_client_=node_->create_client<std_srvs::srv::Trigger>("/mission/start");
     cancel_client_=node_->create_client<std_srvs::srv::Trigger>("/mission/cancel");
     QPointer<TrafficTestPanel> self(this);auto qos=rclcpp::QoS(1).transient_local();
+    course_sub_=node_->create_subscription<std_msgs::msg::String>("/course/state",qos,
+      [self](std_msgs::msg::String::ConstSharedPtr msg) {
+        auto data=QJsonDocument::fromJson(QByteArray::fromStdString(msg->data)).object();
+        if(!self) {return;}
+        QMetaObject::invokeMethod(self.data(),[self,data]() {
+          if(!self) {return;}
+          self->full_course_=true;
+          self->start_->setText(QString::fromUtf8("开始完整课程"));self->course_->show();
+          auto arm=data["arm"].toObject();
+          QStringList completed;
+          for (const auto & item : data["completed"].toArray()) {completed << item.toString();}
+          self->course_->setText(QString::fromUtf8("课程：%1\n机械臂：%2\n已完成：%3\n%4")
+            .arg(data["stage"].toString()).arg(arm["phase"].toString())
+            .arg(completed.join(" / ")).arg(arm["error"].toString()));
+        },Qt::QueuedConnection);
+      });
     mission_sub_=node_->create_subscription<std_msgs::msg::String>("/mission/state",qos,
       [self](std_msgs::msg::String::ConstSharedPtr msg) {
         auto data=QJsonDocument::fromJson(QByteArray::fromStdString(msg->data)).object();
@@ -146,9 +165,12 @@ public:
           if(!self) {return;}
           self->mission_active_=data["active"].toBool();self->mission_ready_=data["ready"].toBool();
           self->mission_idle_=data["phase"].toString()=="idle";
-          self->mission_->setText(QString::fromUtf8("拓扑任务：%1，拐角 %2/%3\n%4")
+          if (self->full_course_) {
+            self->mission_->setText(QString::fromUtf8("课程导航：%1\n%2")
+              .arg(data["phase"].toString()).arg(data["message"].toString()));
+          } else {self->mission_->setText(QString::fromUtf8("拓扑任务：%1，拐角 %2/%3\n%4")
             .arg(data["phase"].toString()).arg(data["corners_completed"].toInt())
-            .arg(data["expected_corners"].toInt()).arg(data["message"].toString()));
+            .arg(data["expected_corners"].toInt()).arg(data["message"].toString()));}
         },Qt::QueuedConnection);
       });
     scenario_sub_=node_->create_subscription<std_msgs::msg::String>("/scenario/state",qos,
@@ -253,15 +275,16 @@ private:
   }
   bool pending_{false};
   bool resetting_{false},reset_available_{false};
-  bool mission_active_{false},mission_ready_{false},mission_idle_{true};
+  bool mission_active_{false},mission_ready_{false},mission_idle_{true},full_course_{false};
   QPushButton * reset_;
-  QPushButton * start_;QPushButton * cancel_;QLabel * mission_;QLabel * scenario_;
+  QPushButton * start_;QPushButton * cancel_;QLabel * mission_;QLabel * scenario_;QLabel * course_;
   QCheckBox * stop_;QCheckBox * light_;QComboBox * color_;QLabel * state_;QLabel * status_;
   rclcpp::Node::SharedPtr node_;
   Client::SharedPtr stop_client_,light_client_,color_client_;
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr reset_client_;
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr start_client_,cancel_client_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr scene_sub_,state_sub_,session_sub_,mission_sub_,scenario_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr course_sub_;
 };
 }
 PLUGINLIB_EXPORT_CLASS(tony_slam::TrafficTestPanel,rviz_common::Panel)

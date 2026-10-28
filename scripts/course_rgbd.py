@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""RGB-D observations only: yellow cube, support surface and obstacle cloud."""
+import json,time
+from collections import deque
+from pathlib import Path
+import cv2,numpy as np,yaml
+from cv_bridge import CvBridge
+from sensor_msgs.msg import Image,CameraInfo,JointState,PointCloud2
+from sensor_msgs_py.point_cloud2 import create_cloud_xyz32
+from std_msgs.msg import String
+from geometry_msgs.msg import PointStamped
+from rclpy.node import Node
+from rclpy.time import Time
+from rclpy.qos import qos_profile_sensor_data
+from tf2_ros import Buffer,TransformListener,TransformException
+from ament_index_python.packages import get_package_share_directory
+from tony_slam_arm.geometry import CollisionModel
+from tony_slam_traffic.common import matrix,publish_json,latched,spin,stamp_seconds
+
+class RGBD(Node):
+    def __init__(self):
+        super().__init__('course_rgbd');cv2.setNumThreads(1)
+        share=Path(get_package_share_directory('tony_slam'))
+        self.cfg=yaml.safe_load((share/'config/full_course.yaml').read_text())['perception']
+        self.tf=Buffer();self.listener=TransformListener(self.tf,self);self.bridge=CvBridge();self.info=None;self.rgb=None;self.joints={};self.joint_time=0.;self.payload=None
+        self.model=CollisionModel(share);self.seq=0;self.last=0.;self.images=deque(maxlen=12);self.depths=deque(maxlen=8)
+        self.cloud=self.create_publisher(PointCloud2,'/course/depth/obstacles',5)
+        self.events=self.create_publisher(String,'/course/observations',5)
+        self.debug=self.create_publisher(Image,'/course/perception/image',5)
+        self.create_subscription(CameraInfo,'/camera/camera_info',lambda m:setattr(self,'info',m),qos_profile_sensor_data)
+        self.create_subscription(Image,'/camera/image_raw',lambda m:self.images.append(m),qos_profile_sensor_data)
+        self.create_subscription(Image,'/camera/depth/image_raw',lambda m:self.depths.append(m),qos_profile_sensor_data)
+        self.create_timer(.08,self.process_pending)
+        self.create_subscription(JointState,'/robot_joint_states',self.joint,20)
+        self.create_subscription(String,'/course/arm_state',lambda m:setattr(self,'payload',json.loads(m.data).get('payload_offset')),latched())
+    def joint(self,m):self.joints.update(zip(m.name,m.position));self.joint_time=time.monotonic()
+    def process_pending(self):
+        if not self.depths or not self.images:return
+        msg=next((m for m in reversed(self.depths) if self.tf.can_transform(
+            'odom',m.header.frame_id,Time.from_msg(m.header.stamp))),None)
+        if msg is None:return
+        self.rgb=min(self.images,key=lambda m:abs(stamp_seconds(m.header.stamp)-stamp_seconds(msg.header.stamp)))
+        while self.depths and stamp_seconds(self.depths[0].header.stamp)<=stamp_seconds(msg.header.stamp):self.depths.popleft()
+        self.depth(msg)
+    def depth(self,msg):
+        now=time.monotonic()
+        if self.info is None or self.rgb is None or now-self.joint_time>.5:return
+        self.last=now
+        if abs(stamp_seconds(msg.header.stamp)-stamp_seconds(self.rgb.header.stamp))>.08:return
+        try:
+            t=matrix(self.tf.lookup_transform('base_link',msg.header.frame_id,Time.from_msg(msg.header.stamp)))
+            odom=matrix(self.tf.lookup_transform('odom','base_link',Time.from_msg(msg.header.stamp)))
+            d=self.bridge.imgmsg_to_cv2(msg,'passthrough').astype(float)
+            if msg.encoding=='16UC1':d*=.001
+            rgb=self.bridge.imgmsg_to_cv2(self.rgb,'bgr8');hsv=cv2.cvtColor(rgb,cv2.COLOR_BGR2HSV)
+            k=self.info.k;step=self.cfg['pixel_stride'];v,u=np.mgrid[0:d.shape[0]:step,0:d.shape[1]:step]
+            z=d[v,u];valid=np.isfinite(z)&(z>.09)&(z<self.cfg['max_depth'])
+            u,v,z=u[valid],v[valid],z[valid]
+            optical=np.c_[(u-k[2])*z/k[0],(v-k[5])*z/k[4],z]
+            base=optical@t[:3,:3].T+t[:3,3]
+            _,keep=self.model.filter_and_footprint(self.joints,base,self.payload)
+            # Keep observed ground endpoints for clearing rays; VoxelLayer's height
+            # threshold prevents them from marking obstacles.
+            self.cloud.publish(create_cloud_xyz32(msg.header,optical[keep].astype(np.float32).tolist()))
+            yellow=cv2.inRange(hsv,np.array(self.cfg['yellow_hsv_lower']),np.array(self.cfg['yellow_hsv_upper']))
+            brown=cv2.inRange(hsv,np.array([6,70,20]),np.array([27,255,210]))
+            yellow=cv2.morphologyEx(yellow,cv2.MORPH_OPEN,np.ones((3,3),np.uint8))
+            # A 30 mm cube is only a few pixels wide at the search distance.
+            # Decimate the costmap cloud, never the object localization samples.
+            ov,ou=np.nonzero(((yellow>0)|(brown>0))&np.isfinite(d)&(d>.09)&(d<self.cfg['max_depth']))
+            oz=d[ov,ou];object_optical=np.c_[(ou-k[2])*oz/k[0],(ov-k[5])*oz/k[4],oz]
+            object_base=object_optical@t[:3,:3].T+t[:3,3]
+            _,object_keep=self.model.filter_and_footprint(self.joints,object_base,self.payload)
+            objects={};debug=rgb.copy()
+            for kind,mask in [('cube',yellow),('box',brown)]:
+                contours,_=cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+                candidates=[]
+                for contour in contours:
+                    if cv2.contourArea(contour)<(6 if kind=='cube' else 80):continue
+                    x,y,w,h=cv2.boundingRect(contour)
+                    inside=(ou>=x)&(ou<x+w)&(ov>=y)&(ov<y+h)&(mask[ov,ou]>0)&object_keep
+                    if kind=='cube' and inside.sum()>=3:
+                        # RGB raster edges can contain the background depth.
+                        # Retain the compact depth cluster before measuring XYZ extent.
+                        inside&=np.abs(oz-np.median(oz[inside]))<.04
+                    points=object_base[inside]
+                    if len(points)<(3 if kind=='cube' else 10):continue
+                    points=points[(points[:,2]>.06)&(points[:,2]<.38)]
+                    if len(points)<3:continue
+                    lo,hi=np.quantile(points,[.05,.95],axis=0)
+                    if kind=='cube':
+                        if np.max(hi-lo)>.08:continue
+                        center=np.median(points,axis=0)
+                        # Near the station the camera mainly sees the top face.
+                        # Adding a horizontal half-side here would shift the target.
+                        top=points[points[:,2]>hi[2]-.004]
+                        if len(top)>=3:
+                            center=np.median(top,axis=0);center[2]=hi[2]-.015
+                        else:
+                            ray=center[:2]-t[:2,3];ray/=np.linalg.norm(ray)
+                            center[:2]+=ray*.015
+                    else:
+                        if hi[2]<.17 or hi[0]-lo[0]>.5 or hi[1]-lo[1]>.5:continue
+                        center_x=hi[0]-.075 if hi[2]-lo[2]<.03 else lo[0]+.075
+                        center=np.array([center_x,(lo[1]+hi[1])/2,hi[2]-.11])
+                    p=odom[:3,:3]@center+odom[:3,3]
+                    candidates.append((float(np.linalg.norm(center[:2])),dict(position=p.tolist(),base_position=center.tolist(),
+                        bounds_base=[lo.tolist(),hi.tolist()],size=self.cfg['box_size'] if kind=='box' else [.03]*3)))
+                    cv2.rectangle(debug,(x,y),(x+w,y+h),(0,255,255),2)
+                if candidates:objects[kind]=min(candidates,key=lambda x:x[0])[1]
+            self.seq+=1
+            publish_json(self.events,dict(stamp=stamp_seconds(msg.header.stamp),frame='odom',sequence=self.seq,objects=objects,
+                cloud_points=int(keep.sum())))
+            im=self.bridge.cv2_to_imgmsg(debug,'bgr8');im.header=msg.header;self.debug.publish(im)
+        except (TransformException,ValueError,cv2.error) as error:
+            self.get_logger().warn('RGB-D frame skipped: '+str(error),throttle_duration_sec=5.)
+if __name__=='__main__':spin(RGBD)
