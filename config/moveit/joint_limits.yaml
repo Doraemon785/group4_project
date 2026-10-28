@@ -1,0 +1,9 @@
+default_velocity_scaling_factor: 0.2
+default_acceleration_scaling_factor: 0.2
+joint_limits:
+  waist: {has_velocity_limits: true, max_velocity: 0.5, has_acceleration_limits: true, max_acceleration: 0.5}
+  shoulder: {has_velocity_limits: true, max_velocity: 0.5, has_acceleration_limits: true, max_acceleration: 0.5}
+  elbow: {has_velocity_limits: true, max_velocity: 0.5, has_acceleration_limits: true, max_acceleration: 0.5}
+  wrist_angle: {has_velocity_limits: true, max_velocity: 0.5, has_acceleration_limits: true, max_acceleration: 0.5}
+  left_finger: {has_velocity_limits: true, max_velocity: 0.01, has_acceleration_limits: true, max_acceleration: 0.02}
+  right_finger: {has_velocity_limits: true, max_velocity: 0.01, has_acceleration_limits: true, max_acceleration: 0.02}

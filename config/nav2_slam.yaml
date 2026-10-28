@@ -248,7 +248,7 @@ velocity_smoother:
     use_sim_time: true
     smoothing_frequency: 20.0
     scale_velocities: false
-    feedback: CLOSED_LOOP
+    feedback: OPEN_LOOP
     max_velocity:
     - 0.14
     - 0.0

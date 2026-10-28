@@ -1,0 +1,5 @@
+<library path="tony_arm_servo_panel">
+  <class name="tony_slam/ArmServo" type="tony_slam::ArmServoPanel" base_class_type="rviz_common::Panel">
+    <description>Mock MoveIt Servo enable and actual-pose storage.</description>
+  </class>
+</library>

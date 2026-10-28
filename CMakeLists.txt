@@ -4,6 +4,7 @@ project(tony_slam)
 find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_python REQUIRED)
 ament_python_install_package(tony_slam_traffic)
+ament_python_install_package(tony_slam_arm)
 find_package(gazebo_ros REQUIRED)
 find_package(gazebo_plugins REQUIRED)
 find_package(gazebo REQUIRED)
@@ -50,6 +51,20 @@ find_package(rviz_default_plugins REQUIRED)
 find_package(rviz_rendering REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(Qt5 REQUIRED COMPONENTS Widgets)
+find_package(moveit_servo REQUIRED)
+find_package(controller_manager_msgs REQUIRED)
+find_package(yaml-cpp REQUIRED)
+add_executable(arm_servo_bridge src/arm_servo_bridge.cpp)
+target_compile_features(arm_servo_bridge PRIVATE cxx_std_17)
+ament_target_dependencies(arm_servo_bridge moveit_servo controller_manager_msgs rclcpp std_msgs std_srvs)
+target_link_libraries(arm_servo_bridge moveit_servo::pose_tracking yaml-cpp)
+install(TARGETS arm_servo_bridge DESTINATION lib/${PROJECT_NAME})
+add_library(tony_arm_servo_panel SHARED src/arm_servo_panel.cpp)
+target_compile_features(tony_arm_servo_panel PRIVATE cxx_std_17)
+ament_target_dependencies(tony_arm_servo_panel rviz_common pluginlib rclcpp std_msgs std_srvs)
+target_link_libraries(tony_arm_servo_panel Qt5::Widgets)
+pluginlib_export_plugin_description_file(rviz_common arm_servo_plugins.xml)
+install(TARGETS tony_arm_servo_panel LIBRARY DESTINATION lib)
 add_library(tony_traffic_test_panel SHARED src/traffic_test_panel.cpp)
 target_compile_features(tony_traffic_test_panel PRIVATE cxx_std_17)
 ament_target_dependencies(tony_traffic_test_panel rviz_common rviz_default_plugins
@@ -68,6 +83,7 @@ install(TARGETS tony_traffic_gui_sync LIBRARY DESTINATION lib)
 
 # Explicit lists keep local archives and unrelated files out of the package.
 install(DIRECTORY urdf meshes DESTINATION share/${PROJECT_NAME})
+install(DIRECTORY config/moveit DESTINATION share/${PROJECT_NAME}/config)
 install(DIRECTORY gazebo/traffic DESTINATION share/${PROJECT_NAME}/gazebo)
 install(FILES
   gazebo/course_world.sdf
@@ -89,6 +105,7 @@ install(FILES
   DESTINATION share/${PROJECT_NAME}/config)
 install(FILES
   launch/gazebo_course.launch.py
+  launch/arm_moveit_demo.launch.py
   launch/rviz_collision_compare.launch.py
   launch/slam_navigation.launch.py
   launch/traffic_test.launch.py
@@ -99,6 +116,7 @@ install(FILES
   DESTINATION share/${PROJECT_NAME}/launch)
 install(FILES
   rviz/collision_compare_side_by_side.rviz
+  rviz/arm_moveit.rviz
   rviz/slam_navigation.rviz
   rviz/slam_raw_map.rviz
   rviz/traffic_test.rviz

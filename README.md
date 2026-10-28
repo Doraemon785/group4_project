@@ -1,5 +1,115 @@
 # Online SLAM navigation
 
+## Arm Mock: MoveIt 2 and ros2_control
+
+Build in this workspace on `main`, then source the installation printed by the
+build script. Stop a running arm demo before rebuilding its installation.
+
+```bash
+bash scripts/build_workspace.sh
+source install/$(git rev-parse --short=12 HEAD)/setup.bash
+ros2 launch tony_slam arm_moveit_demo.launch.py
+```
+
+This opens RViz with the complete robot and MotionPlanning panel. It runs on
+local-only ROS domain 201 independently of navigation or a real robot. All hardware
+is `mock_components/GenericSystem`; there is no serial driver, Gazebo or base
+velocity source. Startup sends no trajectory. `rviz:=false` starts the same Mock
+control/planning stack without the GUI; `domain_id:=202` is used by the fixture.
+Hardware robot domain 29 is rejected. The domain setting applies to the spawned
+nodes; use the matching `ROS_DOMAIN_ID` and `ROS_LOCALHOST_ONLY=1` for CLI clients.
+
+In RViz:
+
+1. Select planning group **arm**, keep Start State at **current**, and choose
+   Goal State **ready** or **look_left**. Click **Plan**, inspect the preview,
+   then **Execute**. To set a Cartesian target by dragging, select **arm** and
+   the toolbar **Interact** tool, then drag the cyan sphere at the gripper.
+   This uses MoveIt's native interactive marker. Left-drag moves in the view
+   plane; Shift-drag changes view depth. The marker can separate from the goal
+   robot at unreachable targets; no custom sphere clamp is installed.
+   The goal robot changes through collision-aware IK; the current
+   robot stays still until **Plan** and **Execute**. The marker is enabled by
+   **Displays → MotionPlanning → Planning Request → Query Goal State**; its
+   **Interactive Marker Size** is 0.18 m. The **Joints** tab also supports joint
+   targets. The four-DOF arm supports position-only IK; arbitrary six-DOF marker
+   poses are not guaranteed. Unreachable/colliding drag targets are rejected.
+2. Select **hand**, choose **open**, **half_open** or **min_closed**, then Plan and
+   Execute. The right finger follows the left with multiplier -1. These are
+   geometric aperture targets, not grasp-force control. **min_closed** uses the
+   canonical vendor-model joint limit (+/-0.015 m), which still leaves about
+   12 mm between the modeled fingertips. It does not mean fingertip contact.
+3. **Stop** interrupts execution using MoveIt's `trajectory_execution_event`
+   interface. In MoveIt 2.5 on Humble the separate ExecuteTrajectory action's cancellation
+   request did not interrupt promptly in testing; do not rely on that cancel RPC.
+   A stop can appear as PREEMPTED/aborted rather than successful completion.
+
+The **Arm Servo** panel provides an optional live mode (off at startup):
+
+1. With Servo off, use **arm → ready → Plan & Execute** to leave the straight
+   initial pose. Keep the goal marker close to the actual gripper.
+2. Check **启用 Servo**. With **arm + Interact**, left-drag the native cyan sphere
+   in the view plane; Shift-drag changes view depth. The Mock arm follows through
+   upstream MoveIt **PoseTracking + Servo**, without Plan/Execute on each update.
+   Release the mouse to stop. Move gradually: targets more than 5 cm from the
+   actual end effector are rejected. Four-DOF control tracks XYZ, allowing
+   orientation drift; the original native marker can still show an unreachable
+   target, and no custom endpoint clamp is installed.
+3. Uncheck Servo to stop and return control to Plan/Execute. The original
+   `arm_controller` JTC and the dedicated official position `servo_controller`
+   are mutually exclusive. The gripper controller remains separate. Servo
+   performs collision/singularity/limit checks; the panel displays its status.
+   Lost mouse feedback (0.6 s), GUI heartbeat (0.8 s), or stale joint feedback
+   (0.5 s) stops tracking; GUI/feedback loss also disables Servo.
+4. Enter a name in the editable pose selection box and click **保存当前位姿**.
+   This stores actual feedback joint values (including the fingers), XYZ,
+   quaternion and timestamp in `~/.local/share/tony_slam/mock_arm_poses.yaml`.
+   Existing names are listed; explicitly saving the same name overwrites it.
+   Saving does not move the robot or store the unexecuted goal model. An empty
+   name generates a timestamp name. This selector lists saved records; it does
+   not execute or restore a record. The location can be changed with launch
+   argument `saved_poses_file:=/absolute/path/poses.yaml`.
+
+Servo configuration is `config/moveit/servo.yaml`: 50 Hz, official Butterworth
+smoothing, position-only Float64MultiArray commands to
+`/px100/servo_controller/commands`, upstream PoseTracking XYZ P gains 1.5 (I/D 0),
+angular gains 0, and an XYZ drift mask set through the official Servo service.
+Mouse feedback is transformed from RViz's fixed frame to `base_link`. The bridge
+only manages UI inputs, controller ownership and pose storage; it implements no
+replacement IK or joint-level motion controller. It only enables on verified
+GenericSystem Mock hardware with fresh feedback and a live RViz panel.
+
+Geometry still comes only from `urdf/robot.urdf`. The demo adds Mock interfaces,
+finger mimic and named poses in memory, freezes all non-arm joints and anchors
+the base in `world`; it preserves all 32 canonical collision shapes and the
+reviewed SRDF collision exemptions. Arm-to-body/sensor and planning-scene
+collisions remain checked. It does not change the navigation URDF or publish
+odometry. Joint feedback is `/px100/joint_states`; controller actions are
+`/px100/{arm_controller,gripper_controller}/follow_joint_trajectory`.
+
+Configuration lives in `config/moveit/`: controller loop 50 Hz, position commands
+and feedback, initial arm pose 0/finger half-opening 0.026 m, OMPL RRTConnect, KDL
+position-only IK, default execution scaling 0.2. Mock mirrors commands ideally;
+successful execution does not validate motor dynamics, payload or real grasping.
+Optional missing object-recognition/octomap sensor messages do not prevent this
+manual planning-scene demo; no camera perception is configured. Several fixed
+visual links have their collisions merged into the preserved body envelopes.
+
+Regression commands (never the physical robot domain):
+
+```bash
+PYTHONPATH=. python3 -m unittest discover -s tests -p test_arm_mock_description.py
+ros2 launch tony_slam arm_moveit_demo.launch.py rviz:=false domain_id:=202
+# Another terminal, with the same installation sourced:
+ROS_DOMAIN_ID=202 ROS_LOCALHOST_ONLY=1 python3 tests/arm_mock_integration_check.py
+```
+
+The integration fixture checks actual MoveIt planning and execution through the
+Mock controller, coupled finger feedback, position IK, self/world collisions,
+and Stop holding position. It verifies the hardware plugin before commanding.
+Direct controller commands bypass MoveIt's collision checking; use the
+MotionPlanning interface for planning and execution.
+
 ## Topology-guided outer lap
 
 Build/source the selected installation, then run:
