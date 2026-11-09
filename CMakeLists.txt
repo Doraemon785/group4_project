@@ -65,6 +65,12 @@ ament_target_dependencies(tony_arm_servo_panel rviz_common pluginlib rclcpp std_
 target_link_libraries(tony_arm_servo_panel Qt5::Widgets)
 pluginlib_export_plugin_description_file(rviz_common arm_servo_plugins.xml)
 install(TARGETS tony_arm_servo_panel LIBRARY DESTINATION lib)
+add_library(tony_arm_real_panel SHARED src/arm_real_panel.cpp)
+target_compile_features(tony_arm_real_panel PRIVATE cxx_std_17)
+ament_target_dependencies(tony_arm_real_panel rviz_common pluginlib rclcpp std_msgs std_srvs)
+target_link_libraries(tony_arm_real_panel Qt5::Widgets)
+pluginlib_export_plugin_description_file(rviz_common arm_real_plugins.xml)
+install(TARGETS tony_arm_real_panel LIBRARY DESTINATION lib)
 add_library(tony_traffic_test_panel SHARED src/traffic_test_panel.cpp)
 target_compile_features(tony_traffic_test_panel PRIVATE cxx_std_17)
 ament_target_dependencies(tony_traffic_test_panel rviz_common rviz_default_plugins
@@ -106,6 +112,7 @@ install(FILES
 install(FILES
   launch/gazebo_course.launch.py
   launch/arm_moveit_demo.launch.py
+  launch/arm_real_view.launch.py
   launch/rviz_collision_compare.launch.py
   launch/slam_navigation.launch.py
   launch/traffic_test.launch.py
@@ -123,6 +130,7 @@ install(FILES
   DESTINATION share/${PROJECT_NAME}/rviz)
 install(PROGRAMS
   scripts/publish_zero_joint_states.py
+  scripts/prepare_real_arm_session.py
   scripts/click_to_nav_goal.py
   scripts/front_marker_detector.py
   scripts/slam_scan_filter.py
@@ -139,5 +147,6 @@ install(PROGRAMS
   scripts/generate_traffic_assets.py
   DESTINATION share/${PROJECT_NAME}/scripts)
 install(FILES model_manifest.json README.md DESTINATION share/${PROJECT_NAME})
+install(FILES Docs/arm_real/README.md DESTINATION share/${PROJECT_NAME}/Docs/arm_real)
 
 ament_package()

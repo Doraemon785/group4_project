@@ -1,0 +1,3 @@
+# Preserve every motor's mode, torque state and profiles while connecting.
+groups: {}
+singles: {}

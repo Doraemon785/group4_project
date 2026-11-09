@@ -1,0 +1,5 @@
+<library path="tony_interbotix_arm">
+  <class name="tony_arm_control/InterbotixArmSystem" type="tony_arm_control::InterbotixArmSystem" base_class_type="hardware_interface::SystemInterface">
+    <description>Position commands through the official Interbotix SDK; four arm joints only.</description>
+  </class>
+</library>

@@ -349,3 +349,16 @@ covariances and restores the speed sign from consecutive encoder displacement
 projected onto the encoder heading. The plugin publishes `/wheel/odometry_raw`;
 EKF still consumes `/wheel/odometry`. No simulator truth or commanded velocity
 is used to infer motion. This is required for closed-loop smoothing and backup.
+
+## Real arm execution
+
+The four-joint real PX100 entry uses MoveIt, a robot-side authorization action,
+the official JointTrajectoryController and a thin Interbotix SDK interface.
+Startup leaves both arm and wrist controllers inactive. The explicit wrist mode
+uses a `wrist_test` planning group, an official single-joint JTC and SDK single
+commands, preserving the other motors' goals. Command/start discontinuities are
+rejected before execution; the panel separates measured angles, references, ROS
+commands and device goal readback. Stop confirmation requires fresh post-stop
+observations and acceptable holding error. Repeated Stop does not reset its hold target. See
+[real-arm setup, stop semantics and isolated tests](Docs/arm_real/README.md).
+This software refactor has not yet passed a new physical-arm acceptance test.

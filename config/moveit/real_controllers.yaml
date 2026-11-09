@@ -1,0 +1,38 @@
+/px100/controller_manager:
+  ros__parameters:
+    update_rate: 10
+    arm_controller:
+      type: joint_trajectory_controller/JointTrajectoryController
+    wrist_controller:
+      type: joint_trajectory_controller/JointTrajectoryController
+/px100/arm_controller:
+  ros__parameters:
+    joints: [waist, shoulder, elbow, wrist_angle]
+    command_interfaces: [position]
+    state_interfaces: [position]
+    open_loop_control: false
+    set_last_command_interface_value_as_state_on_activation: true
+    allow_partial_joints_goal: false
+    allow_nonzero_velocity_at_trajectory_end: false
+    state_publish_rate: 10.0
+    action_monitor_rate: 20.0
+    constraints:
+      goal_time: 3.0
+      waist: {trajectory: 0.10, goal: 0.03}
+      shoulder: {trajectory: 0.10, goal: 0.03}
+      elbow: {trajectory: 0.10, goal: 0.03}
+      wrist_angle: {trajectory: 0.10, goal: 0.03}
+/px100/wrist_controller:
+  ros__parameters:
+    joints: [wrist_angle]
+    command_interfaces: [position]
+    state_interfaces: [position]
+    open_loop_control: false
+    set_last_command_interface_value_as_state_on_activation: true
+    allow_partial_joints_goal: false
+    allow_nonzero_velocity_at_trajectory_end: false
+    state_publish_rate: 10.0
+    action_monitor_rate: 20.0
+    constraints:
+      goal_time: 3.0
+      wrist_angle: {trajectory: 0.10, goal: 0.03}
