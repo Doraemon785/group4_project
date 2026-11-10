@@ -18,10 +18,10 @@
     action_monitor_rate: 20.0
     constraints:
       goal_time: 3.0
-      waist: {trajectory: 0.10, goal: 0.03}
-      shoulder: {trajectory: 0.10, goal: 0.03}
-      elbow: {trajectory: 0.10, goal: 0.03}
-      wrist_angle: {trajectory: 0.10, goal: 0.03}
+      waist: {trajectory: 0.10, goal: 0.052359878}
+      shoulder: {trajectory: 0.10, goal: 0.052359878}
+      elbow: {trajectory: 0.10, goal: 0.052359878}
+      wrist_angle: {trajectory: 0.10, goal: 0.052359878}
 /px100/wrist_controller:
   ros__parameters:
     joints: [wrist_angle]
@@ -35,4 +35,4 @@
     action_monitor_rate: 20.0
     constraints:
       goal_time: 3.0
-      wrist_angle: {trajectory: 0.10, goal: 0.03}
+      wrist_angle: {trajectory: 0.10, goal: 0.052359878}

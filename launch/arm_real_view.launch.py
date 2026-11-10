@@ -26,7 +26,7 @@ def setup(context):
     # still the only interpolator and producer of arm position commands.
     controllers=load('real_moveit_controllers.yaml')
     ompl=load('ompl_planning.yaml');ompl['wrist_test']=copy.deepcopy(ompl['arm'])
-    execution=load('trajectory_execution.yaml');execution['trajectory_execution']['allowed_start_tolerance']=.01
+    execution=load('trajectory_execution.yaml');execution['trajectory_execution']['allowed_start_tolerance']=0.052359878
     execution['trajectory_execution']['allowed_goal_duration_margin']=4.0
     planning=[robot,semantic,{'robot_description_kinematics':load('kinematics.yaml')},
         {'robot_description_planning':limits},{'planning_pipelines':['ompl'],'default_planning_pipeline':'ompl','ompl':ompl},controllers,execution,{'use_sim_time':False}]

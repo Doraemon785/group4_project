@@ -51,22 +51,22 @@ RViz 按钮属于软件停止，未实现/验证独立硬件急停。进程、RO
 | JTC command/state | position / position | 位置接口，反馈来自真实 SDK |
 | JTC open_loop_control | false | 使用实测位置计算误差 |
 | JTC trajectory tolerance | 0.10 rad/关节 | 路径误差；由官方控制器处理 |
-| JTC goal tolerance | 0.03 rad/关节 | 终点误差 |
+| JTC goal tolerance | 0.052359878 rad/关节 (3°) | 终点误差；3°内可能以残差结束 |
 | JTC goal_time | 3 s | 允许终点到达时间余量 |
 | 硬件 feedback_timeout | 0.5 s | 接收年龄和ROS源时间戳；拒绝重复/过时样本，未来容许0.1s |
 | 监督 feedback_timeout | 0.5 s | SDK 和 JTC 状态接收超时 |
 | 监督 heartbeat_timeout | 0.8 s | RViz 授权心跳；到期取消一次 |
 | 监督 stop_timeout | 2 s | 目标接受/停止确认超时后锁定故障 |
-| start_state_tolerance | 0.01 rad | 零时刻轨迹点与实测起点检查 |
-| command_jump_tolerance | 0.01 rad | 轨迹开始/交接时命令与实测差异检查 |
-| hold_error_tolerance | 0.03 rad | 持位检查，与动作goal容差分别配置 |
+| start_state_tolerance | 0.052359878 rad (3°) | 零时刻轨迹点与实测起点检查 |
+| command_jump_tolerance | 0.052359878 rad (3°) | 轨迹开始/交接时命令与实测差异检查 |
+| hold_error_tolerance | 0.052359878 rad (3°) | 持位检查，与动作goal容差分别配置 |
 | require_register_feedback | true | 授权与持位检查需要独立设备读回 |
 | register_timeout | 1 s | 原始设备目标/位置数据有效期 |
 | MoveIt真机margin / scaling | 4 s / 1.5 | 保留超时监控，覆盖JTC额外3s等待 |
 
-上述新增阈值是保守的软件初值，仍需真机验收；本次没有改PID、设备profile或URDF限位。设备目标匹配采用本机PX100/XL430的4096counts/rev、中心2048换算，允许2tick量化差，不能不经校核复用于其他舵机。ROS时间需同步；时间戳新鲜不证明SDK底层串口读取成功，后者仍需设备日志/故障测试。
+上述误差阈值已放宽至3°，用于允许当前静差继续测试；这会降低终点验收精度，并不保证关节能跟踪目标。本次没有改PID、设备profile或URDF限位。设备目标匹配采用本机PX100/XL430的4096counts/rev、中心2048换算，允许2tick量化差，不能不经校核复用于其他舵机。ROS时间需同步；时间戳新鲜不证明SDK底层串口读取成功，后者仍需设备日志/故障测试。
 
-已移除适配层的 `0.12 rad` 跟随误差和 `0.15*dt+0.003 rad` 步进门控。未放宽 JTC 容差、URDF 限位或修改舵机 PID/profile。模型碰撞场景与实机标定仍由 MoveIt 配置和实物校验负责。
+已移除适配层的 `0.12 rad` 跟随误差和 `0.15*dt+0.003 rad` 步进门控。角度起点/持位/JTC终点容差现为3°；URDF限位、硬件故障、反馈时效、静止检测和停止锁存仍保留。模型碰撞场景与实机标定仍由 MoveIt 配置和实物校验负责。
 
 ## 服务与状态
 

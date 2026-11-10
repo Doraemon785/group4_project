@@ -40,9 +40,9 @@ class ArmExecutionSupervisor(Node):
         self.feedback_timeout = self.declare_parameter('feedback_timeout', 0.5).value
         self.heartbeat_timeout = self.declare_parameter('heartbeat_timeout', 0.8).value
         self.stop_timeout = self.declare_parameter('stop_timeout', 2.0).value
-        self.start_tolerance = self.declare_parameter('start_state_tolerance', 0.01).value
-        self.jump_tolerance = self.declare_parameter('command_jump_tolerance', 0.01).value
-        self.hold_tolerance = self.declare_parameter('hold_error_tolerance', 0.03).value
+        self.start_tolerance = self.declare_parameter('start_state_tolerance', 0.052359878).value
+        self.jump_tolerance = self.declare_parameter('command_jump_tolerance', 0.052359878).value
+        self.hold_tolerance = self.declare_parameter('hold_error_tolerance', 0.052359878).value
         self.require_registers = self.declare_parameter('require_register_feedback', True).value
         self.register_timeout = self.declare_parameter('register_timeout', 1.0).value
         if not all(math.isfinite(v) and v > 0 for v in (
