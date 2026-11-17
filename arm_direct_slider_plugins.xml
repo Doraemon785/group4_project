@@ -1,0 +1,5 @@
+<library path="tony_arm_direct_slider_panel">
+  <class name="tony_slam/ArmDirectSlider" type="tony_slam::ArmDirectSliderPanel" base_class_type="rviz_common::Panel">
+    <description>Direct single-joint SDK position sliders.</description>
+  </class>
+</library>

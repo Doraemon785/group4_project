@@ -10,6 +10,7 @@ find_package(gazebo_plugins REQUIRED)
 find_package(gazebo REQUIRED)
 find_package(robot_localization REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(interbotix_xs_msgs REQUIRED)
 find_package(rosgraph_msgs REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(tf2 REQUIRED)
@@ -78,6 +79,12 @@ ament_target_dependencies(tony_traffic_test_panel rviz_common rviz_default_plugi
 target_link_libraries(tony_traffic_test_panel Qt5::Widgets)
 pluginlib_export_plugin_description_file(rviz_common traffic_plugins.xml)
 install(TARGETS tony_traffic_test_panel LIBRARY DESTINATION lib)
+add_library(tony_arm_direct_slider_panel SHARED src/arm_direct_slider_panel.cpp)
+target_compile_features(tony_arm_direct_slider_panel PRIVATE cxx_std_17)
+ament_target_dependencies(tony_arm_direct_slider_panel rviz_common pluginlib rclcpp sensor_msgs std_msgs std_srvs interbotix_xs_msgs)
+target_link_libraries(tony_arm_direct_slider_panel Qt5::Widgets)
+pluginlib_export_plugin_description_file(rviz_common arm_direct_slider_plugins.xml)
+install(TARGETS tony_arm_direct_slider_panel LIBRARY DESTINATION lib)
 find_library(GAZEBO_GUI_LIBRARY gazebo_gui HINTS ${GAZEBO_LIBRARY_DIRS} REQUIRED)
 add_library(tony_traffic_gui_sync SHARED src/traffic_test_gui_sync.cpp)
 target_compile_features(tony_traffic_gui_sync PRIVATE cxx_std_17)
@@ -113,6 +120,8 @@ install(FILES
   launch/gazebo_course.launch.py
   launch/arm_moveit_demo.launch.py
   launch/arm_real_view.launch.py
+  launch/arm_real_slider.launch.py
+  launch/arm_real_moveit_direct.launch.py
   launch/rviz_collision_compare.launch.py
   launch/slam_navigation.launch.py
   launch/traffic_test.launch.py
@@ -129,6 +138,7 @@ install(FILES
   rviz/traffic_test.rviz
   DESTINATION share/${PROJECT_NAME}/rviz)
 install(PROGRAMS
+  scripts/plot_arm_voltage.py
   scripts/publish_zero_joint_states.py
   scripts/prepare_real_arm_session.py
   scripts/click_to_nav_goal.py

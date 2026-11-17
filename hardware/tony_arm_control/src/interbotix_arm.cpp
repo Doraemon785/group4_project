@@ -103,6 +103,7 @@ public:
         if (fresh()) {
           // Initialize once; no SDK command, torque change, or startup pose.
           positions_ = commands_ = feedback_;
+          last_sent_ = feedback_;  // Do not publish a new target on controller startup.
           return Callback::SUCCESS;
         }
       }
@@ -142,8 +143,12 @@ public:
         active_[i] = false;
     }
     for (size_t i = 0; i < names_.size(); ++i) {
-      if (std::find(start.begin(), start.end(), names_[i] + "/position") != start.end())
+      if (std::find(start.begin(), start.end(), names_[i] + "/position") != start.end()) {
+        // Direct mode may have moved the joint while the controller was inactive.
+        // Seed the interface from the fresh state without emitting an SDK command.
+        positions_[i] = commands_[i] = last_sent_[i] = feedback_[i];
         active_[i] = true;
+      }
     }
     return hardware_interface::return_type::OK;
   }
@@ -164,13 +169,11 @@ public:
     for (size_t i = 0; i < names_.size(); ++i)
       if (active_[i] && (!std::isfinite(commands_[i]) || commands_[i] < lower_[i] || commands_[i] > upper_[i]))
         return fault("Invalid/out-of-limit JTC command rejected");
-    // Only forward JTC's command. Never derive a target from measured position.
+    // Forward the controller's full-arm position command to the vendor SDK.
     if (std::all_of(active_.begin(), active_.end(), [](bool v) { return v; }) && commands_ != last_sent_) {
       interbotix_xs_msgs::msg::JointGroupCommand msg;
       msg.name = "arm"; msg.cmd.assign(commands_.begin(), commands_.end());
       command_pub_->publish(msg); last_sent_ = commands_;
-      RCLCPP_DEBUG(node_->get_logger(), "SDK target %.6f %.6f %.6f %.6f",
-        last_sent_[0], last_sent_[1], last_sent_[2], last_sent_[3]);
     } else if (active_[3] && !active_[0] && commands_[3] != last_sent_[3]) {
       interbotix_xs_msgs::msg::JointSingleCommand msg;
       msg.name = names_[3]; msg.cmd = commands_[3];

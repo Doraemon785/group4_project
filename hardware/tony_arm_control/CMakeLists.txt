@@ -14,5 +14,5 @@ ament_target_dependencies(tony_interbotix_arm rclcpp hardware_interface pluginli
 pluginlib_export_plugin_description_file(hardware_interface arm_hardware.xml)
 install(TARGETS tony_interbotix_arm LIBRARY DESTINATION lib)
 install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})
-install(PROGRAMS scripts/prepare_position_mode.py scripts/arm_execution_supervisor.py DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS scripts/prepare_position_mode.py scripts/arm_execution_supervisor.py scripts/arm_mode_refresh.py scripts/arm_voltage_logger.py scripts/arm_sequential_executor.py DESTINATION lib/${PROJECT_NAME})
 ament_package()
