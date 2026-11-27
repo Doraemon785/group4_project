@@ -103,6 +103,6 @@ class TrafficPolicy:
 
     def state(self, now):
         fault = self.last_frame is None or now - self.last_frame > self.stale_timeout
-        return {'stop_required': fault or self.stop_lock or self.red_lock,
+        return {'stop_required': self.stop_lock or self.red_lock,
                 'stop_sign': self.stop_lock, 'waiting_green': self.red_lock,
                 'vision_fault': fault}

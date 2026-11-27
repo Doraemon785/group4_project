@@ -3,7 +3,6 @@ import json
 import math
 from pathlib import Path
 import threading
-import time
 import xml.etree.ElementTree as ET
 import numpy as np
 import yaml
@@ -14,7 +13,7 @@ from gazebo_msgs.srv import GetEntityState
 from geometry_msgs.msg import PointStamped
 from std_msgs.msg import String
 from std_srvs.srv import SetBool
-from .common import latched, publish_json
+from .common import ros_seconds, latched, publish_json
 from .topology_geometry import yaw
 
 
@@ -57,13 +56,17 @@ class CourseEvents(Node):
             run_id=self.run_id, events=self.events, error=self.error))
 
     def call(self, client, request):
-        if not client.wait_for_service(timeout_sec=2.):
-            raise RuntimeError('Service unavailable: '+client.srv_name)
-        future = client.call_async(request); deadline = time.monotonic()+18.
+        deadline = ros_seconds(self) + 2.
+        while not client.service_is_ready():
+            if self.stop_event.wait(.04):
+                raise InterruptedError()
+            if ros_seconds(self) >= deadline:
+                raise RuntimeError('Service unavailable: '+client.srv_name)
+        future = client.call_async(request); deadline = ros_seconds(self)+18.
         while not future.done():
             if self.stop_event.wait(.04):
                 raise InterruptedError()
-            if time.monotonic() > deadline:
+            if ros_seconds(self) > deadline:
                 raise RuntimeError('Service timeout: '+client.srv_name)
         value = future.result()
         if value is None or not value.success:
@@ -94,8 +97,8 @@ class CourseEvents(Node):
         message = PointStamped();message.header.frame_id='world'
         message.point.x=float(target[0]);message.point.y=float(target[1])
         self.placements[kind].publish(message)
-        deadline=time.monotonic()+6.
-        while time.monotonic()<deadline:
+        deadline=ros_seconds(self)+6.
+        while ros_seconds(self)<deadline:
             item=self.scene.get('positions',{}).get(kind,{})
             if abs(item.get('x',1e9)-target[0])<.02 and abs(item.get('y',1e9)-target[1])<.02:
                 break

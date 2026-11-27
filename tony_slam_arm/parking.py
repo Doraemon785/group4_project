@@ -26,6 +26,6 @@ def observed_bay(grid,start_pose):
             if depth<.65:continue
             entry=np.array([front-.45,v]);inside=np.array([min(front+.60,back-.45),v])
             p0=rot@entry+start_pose[:2];p1=rot@inside+start_pose[:2]
-            if not grid.reachable_straight(p0,p1,.24):continue
+            if np.any(grid.distance([p0,p1]) <= 0.):continue
             options.append((v,dict(entry=p0.tolist(),inside=p1.tolist(),yaw=a,depth=depth,width=abs(v1-v0))))
     return min(options,key=lambda x:x[0])[1] if options else None

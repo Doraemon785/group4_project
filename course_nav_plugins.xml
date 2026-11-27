@@ -1,0 +1,5 @@
+<library path="tony_course_progress">
+  <class type="tony_slam::CourseProgressChecker" base_class_type="nav2_core::ProgressChecker">
+    <description>Allow indefinite stationary intervals during the three-obstacle course.</description>
+  </class>
+</library>

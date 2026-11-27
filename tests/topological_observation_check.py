@@ -78,24 +78,25 @@ def main():
         child=subprocess.Popen([str(Path(get_package_prefix('tony_slam'))/'lib/tony_slam/topological_mission.py'),
             '--ros-args','--params-file',str(share/'config/topological_control.yaml'),
             '-p','route_file:='+str(share/'config/topological_route.yaml'),
-            '-p','behavior_tree:='+str(share/'config/topological_navigation.xml'),
             '-r','/map:=/test/topology_map','-r','/scan_slam:=/test/topology_scan'],
             stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
         wait(lambda:state.get('mission',{}).get('phase')=='idle' and state['mission'].get('ready'),20,'replacement mission ready')
-        call('/mission/start');degraded[0]=True;forward_map(state['map'])
-        wait(lambda:any(s.get('recovery')=='observe' for _,s in history),12,'automatic observation decision')
-        wait(lambda:any(e=='observe:success' for _,e in events),18,'automatic native spin success')
-        wait(lambda:any(e=='backup:success' for _,e in events),15,'automatic checked backup success')
-        assert any(abs(c[2])>.1 for c in commands) and any(c[1]<-.02 for c in commands)
+        call('/mission/start')
+        wait(lambda:state['mission'].get('goal_count',0)>0,10,'first Nav2 destination')
+        destination=state['mission']['goal']
+        degraded[0]=True;forward_map(state['map'])
+        wait(lambda:state['mission']['phase']=='waiting_geometry',120,'current goal finishes before waiting for observations')
+        assert state['mission']['active']
+        assert not any(e.startswith(('observe:', 'backup:')) for _,e in events)
         restored=time.monotonic();degraded[0]=False;forward_map(state['map'])
-        wait(lambda:state['mission']['phase']=='running' and state['mission'].get('geometry_ready'),10,'fresh structure restores tracking')
+        wait(lambda:state['mission']['phase']=='running' and state['mission']['goal']!=destination,15,'next semantic destination')
         call('/mission/cancel')
         wait(lambda:state['mission']['phase']=='canceled',5,'cancel')
         wait(lambda:len(commands)>10 and all(abs(c[1])+abs(c[2])<.001 for c in commands[-10:]),5,'settled stop')
         Path('/tmp/tony_continuous_observation_check.json').write_text(json.dumps(
             dict(events=events,mission_history=history,commands=commands,restored=restored,
                  final=state['mission']),indent=2))
-        print('PASS automatic uncertainty -> observation -> backup -> structure recovery -> cancel')
+        print('PASS in-flight goal survives lost observations; next semantic goal resumes')
     finally:
         if child is not None:
             child.terminate()

@@ -1,0 +1,5 @@
+<library path="tony_pick_preview">
+  <class name="tony_slam/PickPathPreview" type="tony_slam::PickPathPreview" base_class_type="move_group::MoveGroupCapability">
+    <description>Check horizontal insertion on a private copy of the pickup scene.</description>
+  </class>
+</library>

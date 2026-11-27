@@ -1,0 +1,14 @@
+/px100/controller_manager:
+  ros__parameters:
+    update_rate: 50
+    arm_controller:
+      type: joint_trajectory_controller/JointTrajectoryController
+/px100/arm_controller:
+  ros__parameters:
+    joints: [waist, shoulder, elbow, wrist_angle]
+    command_interfaces: [position]
+    state_interfaces: [position]
+    open_loop_control: false
+    allow_partial_joints_goal: false
+    state_publish_rate: 50.0
+    action_monitor_rate: 20.0

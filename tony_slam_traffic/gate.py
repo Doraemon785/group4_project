@@ -1,11 +1,9 @@
-"""The sole final velocity publisher; wall-clock watchdogs fail to zero."""
+"""The sole final velocity publisher; ROS-clock watchdogs fail to zero."""
 import json
-import time
 from geometry_msgs.msg import Twist
 from std_msgs.msg import String
 from rclpy.node import Node
-from rclpy.clock import Clock, ClockType
-from .common import latched, spin
+from .common import ros_seconds, latched, spin
 
 
 class TrafficVelocityGate(Node):
@@ -22,29 +20,29 @@ class TrafficVelocityGate(Node):
         self.create_subscription(String,'/course/control',self.on_course,10)
         self.create_subscription(Twist,'/course/dock_cmd_vel',self.on_dock,10)
         self.create_subscription(String, '/traffic/state', self.on_state, latched())
-        self.create_timer(.025, self.tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
+        self.create_timer(.025, self.tick)
 
     def on_course(self,m):
         try:
             value=json.loads(m.data)
             self.course=value if isinstance(value,dict) and value.get('mode') in ['hold','nav','dock'] else {'mode':'hold'}
-            self.course_time=time.monotonic()
+            self.course_time=ros_seconds(self)
         except ValueError:self.course={'mode':'hold'}
 
-    def on_dock(self,m):self.dock=m;self.dock_time=time.monotonic()
+    def on_dock(self,m):self.dock=m;self.dock_time=ros_seconds(self)
 
     def on_command(self, message):
-        self.command, self.command_time = message, time.monotonic()
+        self.command, self.command_time = message, ros_seconds(self)
 
     def on_state(self, message):
         try:
             self.hold = bool(json.loads(message.data)['stop_required'])
-            self.state_time = time.monotonic()
+            self.state_time = ros_seconds(self)
         except (ValueError, KeyError):
             self.hold = True
 
     def tick(self):
-        now = time.monotonic()
+        now = ros_seconds(self)
         expired = (now-self.command_time > self.get_parameter('command_timeout').value or
                    now-self.state_time > self.get_parameter('state_timeout').value)
         command=self.command

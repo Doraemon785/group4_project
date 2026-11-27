@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>tony_arm_control</name><version>0.1.0</version>
+  <description>Thin four-joint SDK hardware interface and robot-side trajectory authorization.</description>
+  <maintainer email="12410315@mail.sustech.edu.cn">淦家铭</maintainer>
+  <license>BSD-3-Clause</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend><depend>hardware_interface</depend><depend>pluginlib</depend>
+  <depend>sensor_msgs</depend><depend>std_msgs</depend><depend>std_srvs</depend>
+  <depend>interbotix_xs_msgs</depend>
+  <exec_depend>controller_manager</exec_depend><exec_depend>joint_trajectory_controller</exec_depend>
+  <exec_depend>controller_manager_msgs</exec_depend><exec_depend>moveit_msgs</exec_depend>
+  <exec_depend>control_msgs</exec_depend><exec_depend>action_msgs</exec_depend>
+  <exec_depend>rcl_interfaces</exec_depend><exec_depend>rclpy</exec_depend><exec_depend>launch_ros</exec_depend>
+  <exec_depend>interbotix_xs_sdk</exec_depend><exec_depend>interbotix_xsarm_control</exec_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

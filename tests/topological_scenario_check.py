@@ -51,7 +51,7 @@ def main():
                 continue
             if mission.get('active'):
                 mission_samples.append(dict(wall_stamp=time.monotonic(),phase=mission.get('phase'),
-                    goal=mission.get('goal'),updates=mission.get('goal_updates'),
+                    goal=mission.get('goal'),updates=mission.get('goal_count'),
                     corners=mission.get('corners_completed'),hold=state.get('/traffic/state',{}).get('stop_required',True)))
             signature=(mission.get('phase'),mission.get('corners_completed'),mission.get('goal_count'))
             if signature!=last:

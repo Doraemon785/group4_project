@@ -4,12 +4,27 @@ import unittest,xml.etree.ElementTree as ET
 import cv2,numpy as np,yaml
 from tony_slam_arm.gazebo_pick import pick_descriptions,world_tree,finish_sdf
 from tony_slam_arm.course_scene import add_workstations
-from tony_slam_arm.geometry import CollisionModel,circumscribed_footprint
+from tony_slam_arm.geometry import CollisionModel
+from tony_slam_traffic.footprint import outline_path_free
 from tony_slam_arm.parking import observed_bay
 from tony_slam_traffic.topology_geometry import ObservedGrid
 from tony_slam_traffic.vision import detect_markers
 ROOT=Path(__file__).resolve().parents[1]
 class CourseTests(unittest.TestCase):
+    def test_field_navigation_trees_use_async_request_nodes(self):
+        tree = ET.parse(ROOT/'config/field/station_navigation.xml')
+        pipeline = tree.find('./BehaviorTree/PipelineSequence')
+        fallback = pipeline.find('./RateController/Fallback')
+        check, compute = list(fallback)
+        self.assertIsNotNone(check.find('./Inverter/GlobalUpdatedGoal'))
+        follow, recovery = list(pipeline.find('RecoveryNode'))
+        self.assertEqual(follow.tag, 'CourseFollowPath')
+        self.assertEqual(check.find('CoursePathStillFree').get('path'), follow.get('path'))
+        self.assertEqual([node.tag for node in recovery], ['CourseClearLocal', 'CourseComputePathToPose'])
+        for planner in [compute, recovery[1]]:
+            self.assertEqual(planner.tag, 'CourseComputePathToPose')
+            self.assertEqual(planner.attrib, dict(goal='{goal}', path=follow.get('path'), planner_id='GridBased'))
+
     def test_yellow_cube_does_not_trigger_traffic(self):
         image=np.full((240,320,3),100,np.uint8);cv2.rectangle(image,(100,70),(200,170),(0,217,255),-1)
         _,objects=detect_markers(image)
@@ -49,13 +64,12 @@ class CourseTests(unittest.TestCase):
         self.assertGreater(bay['inside'][0],1.)
         data[65:100,40:80]=-1
         self.assertIsNone(observed_bay(ObservedGrid(data,r,origin),[0,0,0]))
-    def test_global_search_envelope_contains_payload_during_rotation(self):
-        model=CollisionModel(ROOT)
-        joints=dict(zip(['waist','shoulder','elbow','wrist_angle'],[0.,-.3,1.5,-1.2]))
-        footprint,_=model.filter_and_footprint(joints,payload=[.013,0,0])
-        envelope=circumscribed_footprint(footprint).astype(np.float32)
-        for angle in np.linspace(0,2*np.pi,49):
-            c,s=np.cos(angle),np.sin(angle)
-            rotated=footprint@np.array([[c,-s],[s,c]])
-            self.assertTrue(all(cv2.pointPolygonTest(envelope,tuple(map(float,p)),True)>-1e-6 for p in rotated))
+    def test_forward_arm_fits_straight_aisle_but_cannot_turn_sideways(self):
+        polygon,_=CollisionModel(ROOT).filter_and_footprint({},payload=[.025,0,0])
+        cells=np.zeros((50,140),np.int8)
+        cells[[3,46],:]=100
+        grid=ObservedGrid(cells,.01,[-.7,-.25])
+        pos=np.zeros(2);target=np.array([.15,0.])
+        self.assertTrue(outline_path_free(grid,polygon,pos,0.,target,0.))
+        self.assertFalse(outline_path_free(grid,polygon,pos,0.,target,np.pi/2))
 if __name__=='__main__':unittest.main()

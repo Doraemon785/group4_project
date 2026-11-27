@@ -32,6 +32,20 @@ class TrafficPolicyTests(unittest.TestCase):
         p.observe([],3.,3.);self.assertTrue(p.state(3.)['stop_sign'])
         p.observe([],3.6,3.6);self.assertFalse(p.state(3.6)['stop_required'])
 
+    def test_sensor_timeouts_alone_do_not_request_stop(self):
+        from unittest.mock import Mock
+        from threading import RLock
+        from types import SimpleNamespace
+        from tony_slam_traffic.supervisor import TrafficSupervisor
+        node = SimpleNamespace(get_clock=Mock(), lock=RLock(), policy=TrafficPolicy(), last_scan=0.,
+                               get_parameter=lambda _: SimpleNamespace(value=1.2))
+        node.get_clock.return_value.now.return_value.nanoseconds = 2_000_000_000
+        state = TrafficSupervisor.state(node)
+        self.assertTrue(state['vision_fault'] and state['scan_fault'])
+        self.assertFalse(state['stop_required'])
+        node.policy.observe([RED], 1., 1.)
+        self.assertTrue(TrafficSupervisor.state(node)['stop_required'])
+
     def test_conflicting_colors_hold(self):
         p=TrafficPolicy();p.observe([RED,GREEN],1.,1.)
         p.observe([RED,GREEN],2.,2.)

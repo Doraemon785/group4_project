@@ -1,0 +1,5 @@
+<library path="tony_strict_smac">
+  <class name="tony_slam/StrictSmac2D" type="tony_strict_smac::SmacPlanner2D" base_class_type="nav2_core::GlobalPlanner">
+    <description>Smac 2D with diagonal moves confined to unobstructed corners.</description>
+  </class>
+</library>

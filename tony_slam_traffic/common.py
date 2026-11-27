@@ -10,6 +10,10 @@ def latched():
     return QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
 
+def ros_seconds(node):
+    return node.get_clock().now().nanoseconds * 1e-9
+
+
 def stamp_seconds(stamp):
     return stamp.sec + stamp.nanosec * 1e-9
 

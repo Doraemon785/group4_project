@@ -1,0 +1,44 @@
+# Geometry shared by perception and arm planning, metres.
+bowl: {diameter: 0.155, height: 0.056}
+marker: {id: 2, black_side: 0.043, workpiece_height: 0.050}
+gimbal:
+  angle_limit: 1.0472
+  rate_limit: 0.40
+  gain: 1.3
+  deadband_pixels: 8
+  search_pitch: 0.28
+  observation_timeout: 0.40
+  reprojection_limit: 1.5
+keepout:
+  resolution: 0.02
+  global_clearance: 0.05
+docking:
+  pick_distance: 0.344  # Leave room to level the open fingers before the workpiece face.
+  approach_distance: 0.66
+  inspection_distance: 0.62
+  pickup_exit_clearance: 0.45
+  position_tolerance: 0.050  # planar distance from the docking goal, pick and place
+  insert_speed: 0.020  # m/s, straight chassis travel with the open arm held level
+  pick_lookahead: 0.10  # distance ahead of the chassis projection on the selected face normal (m)
+  pick_max_speed: 0.035
+# Simulation candidates from the URDF FK model, not measured real arm angles.
+# waist, shoulder, elbow, wrist_angle in radians.
+arm:
+  chassis_planning_margin: 0.002  # metres, radial and at each end of the MoveIt chassis cylinder
+  # Shared by spawn, empty travel and loaded travel; gripper folded low to the left.
+  travel: [1.406, -1.539, 1.417, 0.901]
+  pregrasp_pitch_limit_deg: 15.0  # relative to gravity-level, before insertion
+  pregrasp_seed: [0, 1.69, -0.42, -1.25]
+  grasp_tcp_offset: 0.010  # TCP stops this far before the stem centre.
+  grasp_height_offset: 0.007
+  pregrasp_plane_clearance: 0.003  # Planning buffer in front of the observed workpiece.
+  # Centre of the fingers may move within the 40 mm opening between the two plates.
+  visual_heights: [0.004, 0.002, 0.0]
+  base_insert_retreats: [0.025, 0.015, 0.035, 0.005, 0.045, 0.0]  # m behind the near-face pregrasp
+  alignment_clearance: 0.0015
+  lift_height: 0.050
+  lift: [0, 1.11913, 0.21263, -1.33176]
+  retract: [0, 1.13160, 0.14984, -1.28144]
+  squeeze: 0.009  # Open-loop target per finger, metres.
+  release_retreat_distance: 0.150  # Straight reverse travel before retracting the open arm (m).
+  opening_effort: 2.0

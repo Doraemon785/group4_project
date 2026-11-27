@@ -8,7 +8,8 @@ from launch_ros.parameter_descriptions import ParameterValue
 
 def generate_launch_description():
     defaults=dict(gui='true',rviz='true',initial_stop='false',gazebo_master_uri='http://127.0.0.1:11370',
-                  scene_scale_x='1.0',scene_scale_y='1.0',scenario_enabled='true',autostart_mission='false')
+                  scene_scale_x='1.0',scene_scale_y='1.0',scenario_enabled='true',autostart_mission='false',
+                  legacy_scene='false')
     parameters={key:ParameterValue(LaunchConfiguration(key),value_type=str if key=='gazebo_master_uri'
                 else float if key.startswith('scene_scale_') else bool) for key in defaults}
     parameters['topology']=True

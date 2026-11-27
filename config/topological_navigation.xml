@@ -1,5 +1,5 @@
 <!-- One supervised action, rolling goals. Uncertainty halts FollowPath before
-     collision-checked Nav2 observations. No map clearing to resolve semantics. -->
+     collision-checked Nav2 observations. Recovery resets costmaps, not SLAM. -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
     <ReactiveFallback name="TopologyPolicy">
@@ -14,6 +14,7 @@
             <FollowPath path="{path}" controller_id="FollowPath"/>
           </PipelineSequence>
           <Sequence>
+            <ClearEntireCostmap service_name="global_costmap/clear_entirely_global_costmap"/>
             <ClearEntireCostmap service_name="local_costmap/clear_entirely_local_costmap"/>
             <Wait wait_duration="1"/>
           </Sequence>

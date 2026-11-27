@@ -11,8 +11,6 @@ slam_scan_filter:
     sync_tolerance: 0.075
     pending_timeout: 0.4
     depth_tolerance: 0.10
-    mask_margin_px: 4
-    front_half_angle: 0.65
 traffic_supervisor:
   ros__parameters:
     use_sim_time: true

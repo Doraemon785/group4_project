@@ -20,6 +20,9 @@
   <depend>gazebo_plugins</depend>
   <depend>robot_localization</depend>
   <depend>rclcpp</depend>
+  <depend>rcl_interfaces</depend>
+  <exec_depend>action_msgs</exec_depend>
+  <exec_depend>python3-matplotlib</exec_depend>
   <depend>rosgraph_msgs</depend>
   <depend>eigen</depend>
   <depend>nav_msgs</depend>
@@ -37,8 +40,18 @@
   <exec_depend>rviz2</exec_depend>
   <exec_depend>rclpy</exec_depend>
   <exec_depend>nav2_bringup</exec_depend>
+  <depend>nav2_costmap_2d</depend>
+  <depend>libopencv-dev</depend>
+  <depend>nav2_core</depend>
+  <depend>nav2_smac_planner</depend>
+  <depend>ompl</depend>
+  <build_depend>patch</build_depend>
+  <exec_depend>trajectory_msgs</exec_depend>
   <exec_depend>navigation2</exec_depend>
-  <exec_depend>nav2_msgs</exec_depend>
+  <depend>nav2_msgs</depend>
+  <depend>rclcpp_action</depend>
+  <depend>nav2_util</depend>
+  <depend>nav2_behavior_tree</depend>
   <exec_depend>lifecycle_msgs</exec_depend>
   <exec_depend>slam_toolbox</exec_depend>
   <exec_depend>cv_bridge</exec_depend>
@@ -46,11 +59,13 @@
   <exec_depend>laser_geometry</exec_depend>
   <exec_depend>sensor_msgs_py</exec_depend>
   <exec_depend>python3-opencv</exec_depend>
+  <exec_depend>python3-pyqt5</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-scipy</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>visualization_msgs</exec_depend>
-  <exec_depend>moveit_ros_move_group</exec_depend>
+  <depend>moveit_ros_move_group</depend>
+  <depend>tf2_eigen</depend>
   <exec_depend>moveit_ros_visualization</exec_depend>
   <depend>moveit_servo</depend>
   <depend>controller_manager_msgs</depend>

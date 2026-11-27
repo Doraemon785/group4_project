@@ -15,15 +15,19 @@ from rclpy.qos import qos_profile_sensor_data
 from tf2_ros import Buffer,TransformListener,TransformException
 from ament_index_python.packages import get_package_share_directory
 from tony_slam_arm.geometry import CollisionModel
-from tony_slam_traffic.common import matrix,publish_json,latched,spin,stamp_seconds
+from tony_slam_arm.field_targets import bowl_geometry, marker_pose, tape_center
+from tony_slam_traffic.common import ros_seconds, matrix,publish_json,latched,spin,stamp_seconds
 
 class RGBD(Node):
     def __init__(self):
         super().__init__('course_rgbd');cv2.setNumThreads(1)
+        self.frozen_arm = self.declare_parameter('frozen_arm', False).value
         share=Path(get_package_share_directory('tony_slam'))
         self.cfg=yaml.safe_load((share/'config/full_course.yaml').read_text())['perception']
+        self.field_cfg = (yaml.safe_load((share/'config/field_task.yaml').read_text())
+                          if self.declare_parameter('field_task', False).value else None)
         self.tf=Buffer();self.listener=TransformListener(self.tf,self);self.bridge=CvBridge();self.info=None;self.rgb=None;self.joints={};self.joint_time=0.;self.payload=None
-        self.model=CollisionModel(share);self.seq=0;self.last=0.;self.images=deque(maxlen=12);self.depths=deque(maxlen=8)
+        self.model=CollisionModel(share, moving_gimbal=bool(self.field_cfg));self.seq=0;self.last=0.;self.images=deque(maxlen=12);self.depths=deque(maxlen=8)
         self.cloud=self.create_publisher(PointCloud2,'/course/depth/obstacles',5)
         self.events=self.create_publisher(String,'/course/observations',5)
         self.debug=self.create_publisher(Image,'/course/perception/image',5)
@@ -33,7 +37,7 @@ class RGBD(Node):
         self.create_timer(.08,self.process_pending)
         self.create_subscription(JointState,'/robot_joint_states',self.joint,20)
         self.create_subscription(String,'/course/arm_state',lambda m:setattr(self,'payload',json.loads(m.data).get('payload_offset')),latched())
-    def joint(self,m):self.joints.update(zip(m.name,m.position));self.joint_time=time.monotonic()
+    def joint(self,m):self.joints.update(zip(m.name,m.position));self.joint_time=ros_seconds(self)
     def process_pending(self):
         if not self.depths or not self.images:return
         msg=next((m for m in reversed(self.depths) if self.tf.can_transform(
@@ -43,8 +47,8 @@ class RGBD(Node):
         while self.depths and stamp_seconds(self.depths[0].header.stamp)<=stamp_seconds(msg.header.stamp):self.depths.popleft()
         self.depth(msg)
     def depth(self,msg):
-        now=time.monotonic()
-        if self.info is None or self.rgb is None or now-self.joint_time>.5:return
+        now=ros_seconds(self)
+        if self.info is None or self.rgb is None or (not self.frozen_arm and now-self.joint_time>.5):return
         self.last=now
         if abs(stamp_seconds(msg.header.stamp)-stamp_seconds(self.rgb.header.stamp))>.08:return
         try:
@@ -58,10 +62,14 @@ class RGBD(Node):
             u,v,z=u[valid],v[valid],z[valid]
             optical=np.c_[(u-k[2])*z/k[0],(v-k[5])*z/k[4],z]
             base=optical@t[:3,:3].T+t[:3,3]
-            _,keep=self.model.filter_and_footprint(self.joints,base,self.payload)
+            half_size = .025 if self.field_cfg else .017
+            _,keep=self.model.filter_and_footprint(self.joints,base,self.payload,payload_half_size=half_size)
             # Keep observed ground endpoints for clearing rays; VoxelLayer's height
             # threshold prevents them from marking obstacles.
             self.cloud.publish(create_cloud_xyz32(msg.header,optical[keep].astype(np.float32).tolist()))
+            if self.field_cfg:
+                self.field_observations(msg, rgb, d, base[keep], u[keep], v[keep], t, odom)
+                return
             yellow=cv2.inRange(hsv,np.array(self.cfg['yellow_hsv_lower']),np.array(self.cfg['yellow_hsv_upper']))
             brown=cv2.inRange(hsv,np.array([6,70,20]),np.array([27,255,210]))
             yellow=cv2.morphologyEx(yellow,cv2.MORPH_OPEN,np.ones((3,3),np.uint8))
@@ -114,4 +122,44 @@ class RGBD(Node):
             im=self.bridge.cv2_to_imgmsg(debug,'bgr8');im.header=msg.header;self.debug.publish(im)
         except (TransformException,ValueError,cv2.error) as error:
             self.get_logger().warn('RGB-D frame skipped: '+str(error),throttle_duration_sec=5.)
+
+    def field_observations(self, msg, rgb, depth, points, u, v, optical_to_base, base_to_odom):
+        cfg = self.field_cfg
+        gray = cv2.cvtColor(rgb, cv2.COLOR_BGR2GRAY)
+        intrinsics = np.asarray(self.info.k).reshape(3, 3)
+        distortion = np.asarray(self.info.d)
+        marker = marker_pose(gray, intrinsics, distortion, cfg['marker']['black_side'],
+                             optical_to_base, cfg['marker']['id'])
+        objects = {}
+        if marker is not None:
+            error, top, orientation = marker
+            optical = optical_to_base[:3, :3].T @ (top - optical_to_base[:3, 3])
+            uv, _ = cv2.projectPoints(optical, np.zeros(3), np.zeros(3), intrinsics, distortion)
+            x, y = np.rint(uv.ravel()).astype(int)
+            roi = depth[max(0, y-2):y+3, max(0, x-2):x+3]
+            valid = roi[np.isfinite(roi) & (roi > .08)]
+            if len(valid) and abs(np.median(valid) - optical[2]) < .07:
+                optical *= np.median(valid) / optical[2]
+                top = optical_to_base[:3, :3] @ optical + optical_to_base[:3, 3]
+                center = top - orientation[:, 2] * cfg['marker']['workpiece_height'] / 2
+                direction = base_to_odom[:3, :3] @ orientation[:, 0]
+                objects['workpiece'] = {
+                    'position': (base_to_odom[:3, :3] @ center + base_to_odom[:3, 3]).tolist(),
+                    'yaw': float(np.arctan2(direction[1], direction[0])), 'reprojection_error': error}
+        tape = tape_center(points, gray[v, u])
+        if tape is not None:
+            objects['tape'] = {'position': (base_to_odom[:3, :3] @ tape + base_to_odom[:3, 3]).tolist()}
+        fit = bowl_geometry(points, **cfg['bowl'], tape=tape)
+        if fit is not None:
+            center, radius = fit
+            objects['bowl'] = {
+                'position': (base_to_odom[:3, :3] @ center + base_to_odom[:3, 3]).tolist(),
+                'radius': radius}
+        self.seq += 1
+        publish_json(self.events, dict(stamp=stamp_seconds(msg.header.stamp), frame='odom',
+                     sequence=self.seq, objects=objects, cloud_points=len(points),
+                     observing_base=base_to_odom[:2, 3].tolist()))
+        image = self.bridge.cv2_to_imgmsg(rgb, 'bgr8')
+        image.header = msg.header
+        self.debug.publish(image)
 if __name__=='__main__':spin(RGBD)

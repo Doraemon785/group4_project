@@ -1,0 +1,106 @@
+--- a/Master.cc
++++ b/Master.cc
+@@ -15,6 +15,7 @@
+  *
+ */
+ 
++#include <atomic>
+ #include <functional>
+ #include <thread>
+ #include <mutex>
+@@ -44,6 +45,9 @@
+     /// \brief All the known connections.
+     gazebo::Master::Connection_M connections;
+ 
++    // Do not reuse an index while its async read callbacks may still run.
++    unsigned int nextConnectionIndex = 0;
++
+     /// \brief All the worlds.
+     std::list<std::string> worldNames;
+ 
+@@ -57,7 +61,7 @@
+     std::thread *runThread;
+ 
+     /// \brief True to stop Master.
+-    bool stop;
++    std::atomic_bool stop;
+ 
+     /// \brief Mutex to protect connections.
+     std::recursive_mutex connectionMutex;
+@@ -101,6 +105,7 @@
+ //////////////////////////////////////////////////
+ void Master::OnAccept(transport::ConnectionPtr _newConnection)
+ {
++  std::lock_guard<std::recursive_mutex> lock(this->dataPtr->connectionMutex);
+   // Send the gazebo version string
+   msgs::GzString versionMsg;
+   versionMsg.set_data(std::string("gazebo ") + GAZEBO_VERSION);
+@@ -131,10 +136,8 @@
+ 
+   // Add the connection to our list
+   {
+-    std::lock_guard<std::recursive_mutex> lock(this->dataPtr->connectionMutex);
+-    int index = this->dataPtr->connections.size();
+-
+-    this->dataPtr->connections[index] = _newConnection;
++    const auto index = this->dataPtr->nextConnectionIndex++;
++    this->dataPtr->connections.emplace(index, _newConnection);
+ 
+     // Start reading from the connection
+     using namespace boost::placeholders;
+@@ -150,12 +153,11 @@
+   if (this->dataPtr->stop)
+     return;
+ 
+-  if (!this->dataPtr->connections[_connectionIndex] ||
+-      !this->dataPtr->connections[_connectionIndex]->IsOpen())
++  std::lock_guard<std::recursive_mutex> lock(this->dataPtr->connectionMutex);
++  const auto it = this->dataPtr->connections.find(_connectionIndex);
++  if (it == this->dataPtr->connections.end() || !it->second->IsOpen())
+     return;
+-
+-  // Get the connection
+-  transport::ConnectionPtr conn = this->dataPtr->connections[_connectionIndex];
++  transport::ConnectionPtr conn = it->second;
+ 
+   // Read the next message
+   using namespace boost::placeholders;
+@@ -195,10 +197,10 @@
+ void Master::ProcessMessage(const unsigned int _connectionIndex,
+                             const std::string &_data)
+ {
+-  transport::ConnectionPtr conn = this->dataPtr->connections[_connectionIndex];
+-
+-  if (!conn || !conn->IsOpen())
++  const auto it = this->dataPtr->connections.find(_connectionIndex);
++  if (it == this->dataPtr->connections.end() || !it->second->IsOpen())
+     return;
++  transport::ConnectionPtr conn = it->second;
+ 
+   msgs::Packet packet;
+   packet.ParseFromString(_data);
+@@ -402,15 +404,17 @@
+ {
+   Connection_M::iterator iter;
+ 
+-  // Process the incoming message queue
++  // Drain the queue before taking connectionMutex. OnRead and removal
++  // acquire connectionMutex before msgsMutex.
++  decltype(this->dataPtr->msgs) pending;
+   {
+     std::lock_guard<std::recursive_mutex> lock(this->dataPtr->msgsMutex);
+-    while (!this->dataPtr->msgs.empty())
+-    {
+-      this->ProcessMessage(this->dataPtr->msgs.front().first,
+-                           this->dataPtr->msgs.front().second);
+-      this->dataPtr->msgs.pop_front();
+-    }
++    pending.swap(this->dataPtr->msgs);
++  }
++  for (const auto &message : pending)
++  {
++    std::lock_guard<std::recursive_mutex> lock(this->dataPtr->connectionMutex);
++    this->ProcessMessage(message.first, message.second);
+   }
+ 
+   // Process all the connections

@@ -1,0 +1,10 @@
+arm_execution_supervisor:
+  ros__parameters:
+    feedback_timeout: 0.5
+    heartbeat_timeout: 0.8
+    stop_timeout: 2.0
+    start_state_tolerance: 0.052359878
+    command_jump_tolerance: 0.052359878
+    hold_error_tolerance: 0.052359878
+    require_register_feedback: true
+    register_timeout: 1.0

@@ -46,11 +46,47 @@ target_compile_features(tony_topology_bt PRIVATE cxx_std_17)
 target_compile_definitions(tony_topology_bt PRIVATE BT_PLUGIN_EXPORT)
 ament_target_dependencies(tony_topology_bt rclcpp std_msgs behaviortree_cpp_v3)
 install(TARGETS tony_topology_bt LIBRARY DESTINATION lib)
+find_package(nav2_behavior_tree REQUIRED)
+find_package(nav2_util REQUIRED)
+find_package(nav2_msgs REQUIRED)
+find_package(nav2_costmap_2d REQUIRED)
+find_package(rclcpp_action REQUIRED)
+add_library(tony_course_requests_bt SHARED src/course_navigation_requests.cpp)
+target_compile_features(tony_course_requests_bt PRIVATE cxx_std_17)
+target_compile_definitions(tony_course_requests_bt PRIVATE BT_PLUGIN_EXPORT)
+ament_target_dependencies(tony_course_requests_bt behaviortree_cpp_v3 nav2_behavior_tree
+  nav2_util nav2_msgs nav_msgs rclcpp rclcpp_action nav2_costmap_2d tf2_ros)
+install(TARGETS tony_course_requests_bt LIBRARY DESTINATION lib)
 find_package(rviz_common REQUIRED)
 find_package(rviz_default_plugins REQUIRED)
 find_package(rviz_rendering REQUIRED)
 find_package(pluginlib REQUIRED)
+find_package(nav2_core REQUIRED)
+add_subdirectory(cmake/strict_smac)
+if(gazebo_VERSION VERSION_EQUAL "11.10.2")
+  add_subdirectory(cmake/gazebo_master)
+endif()
+pluginlib_export_plugin_description_file(nav2_core strict_smac_plugin.xml)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc)
+add_library(tony_envelope_clearance SHARED src/envelope_clearance_layer.cpp)
+ament_target_dependencies(tony_envelope_clearance nav2_costmap_2d pluginlib)
+target_include_directories(tony_envelope_clearance PRIVATE ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(tony_envelope_clearance ${OpenCV_LIBS})
+pluginlib_export_plugin_description_file(nav2_costmap_2d course_costmap_plugins.xml)
+install(TARGETS tony_envelope_clearance LIBRARY DESTINATION lib)
+add_library(tony_course_progress SHARED src/course_progress_checker.cpp)
+ament_target_dependencies(tony_course_progress nav2_core pluginlib)
+pluginlib_export_plugin_description_file(nav2_core course_nav_plugins.xml)
+install(TARGETS tony_course_progress LIBRARY DESTINATION lib)
 find_package(Qt5 REQUIRED COMPONENTS Widgets)
+find_package(moveit_ros_move_group REQUIRED)
+find_package(tf2_eigen REQUIRED)
+add_library(tony_pick_preview SHARED src/pick_path_preview.cpp)
+target_compile_features(tony_pick_preview PRIVATE cxx_std_17)
+ament_target_dependencies(tony_pick_preview moveit_ros_move_group pluginlib tf2_eigen)
+pluginlib_export_plugin_description_file(moveit_ros_move_group pick_preview_plugin.xml)
+install(TARGETS tony_pick_preview LIBRARY DESTINATION lib)
+
 find_package(moveit_servo REQUIRED)
 find_package(controller_manager_msgs REQUIRED)
 find_package(yaml-cpp REQUIRED)
@@ -72,6 +108,23 @@ ament_target_dependencies(tony_traffic_test_panel rviz_common rviz_default_plugi
 target_link_libraries(tony_traffic_test_panel Qt5::Widgets)
 pluginlib_export_plugin_description_file(rviz_common traffic_plugins.xml)
 install(TARGETS tony_traffic_test_panel LIBRARY DESTINATION lib)
+find_package(rcl_interfaces REQUIRED)
+find_package(interbotix_xs_msgs QUIET)
+if(interbotix_xs_msgs_FOUND)
+  add_library(tony_arm_direct_slider_panel SHARED src/arm_direct_slider_panel.cpp)
+  target_compile_features(tony_arm_direct_slider_panel PRIVATE cxx_std_17)
+  ament_target_dependencies(tony_arm_direct_slider_panel rviz_common pluginlib rclcpp
+    rcl_interfaces sensor_msgs std_msgs std_srvs interbotix_xs_msgs)
+  target_link_libraries(tony_arm_direct_slider_panel Qt5::Widgets)
+  pluginlib_export_plugin_description_file(rviz_common arm_direct_slider_plugins.xml)
+  install(TARGETS tony_arm_direct_slider_panel LIBRARY DESTINATION lib)
+endif()
+add_library(tony_arm_real_panel SHARED src/arm_real_panel.cpp)
+target_compile_features(tony_arm_real_panel PRIVATE cxx_std_17)
+ament_target_dependencies(tony_arm_real_panel rviz_common pluginlib rclcpp std_msgs std_srvs)
+target_link_libraries(tony_arm_real_panel Qt5::Widgets)
+pluginlib_export_plugin_description_file(rviz_common arm_real_plugins.xml)
+install(TARGETS tony_arm_real_panel LIBRARY DESTINATION lib)
 find_library(GAZEBO_GUI_LIBRARY gazebo_gui HINTS ${GAZEBO_LIBRARY_DIRS} REQUIRED)
 add_library(tony_traffic_gui_sync SHARED src/traffic_test_gui_sync.cpp)
 target_compile_features(tony_traffic_gui_sync PRIVATE cxx_std_17)
@@ -83,7 +136,7 @@ install(TARGETS tony_traffic_gui_sync LIBRARY DESTINATION lib)
 
 # Explicit lists keep local archives and unrelated files out of the package.
 install(DIRECTORY urdf meshes DESTINATION share/${PROJECT_NAME})
-install(DIRECTORY config/moveit DESTINATION share/${PROJECT_NAME}/config)
+install(DIRECTORY config/moveit config/field DESTINATION share/${PROJECT_NAME}/config)
 install(DIRECTORY gazebo/traffic DESTINATION share/${PROJECT_NAME}/gazebo)
 install(FILES
   gazebo/course_world.sdf
@@ -94,6 +147,8 @@ install(FILES
   DESTINATION share/${PROJECT_NAME}/gazebo)
 install(FILES
   config/course_scene.yaml
+  config/field_scene.yaml
+  config/field_task.yaml
   config/pick_demo.yaml
   config/full_course.yaml
   config/ekf.yaml
@@ -101,13 +156,18 @@ install(FILES
   config/slam_toolbox.yaml
   config/traffic.yaml
   config/topological_route.yaml
+  config/field_topological_route.yaml
   config/topological_control.yaml
   config/course_events.yaml
   config/topological_navigation.xml
   DESTINATION share/${PROJECT_NAME}/config)
 install(FILES
   launch/gazebo_course.launch.py
+  launch/course_camera_debug.launch.py
   launch/arm_moveit_demo.launch.py
+  launch/arm_real_view.launch.py
+  launch/arm_real_slider.launch.py
+  launch/arm_real_moveit_direct.launch.py
   launch/gazebo_pick_demo.launch.py
   launch/full_course.launch.py
   launch/full_course_test.launch.py
@@ -128,9 +188,15 @@ install(FILES
   DESTINATION share/${PROJECT_NAME}/rviz)
 install(PROGRAMS
   scripts/publish_zero_joint_states.py
+  scripts/arm_sparse_jtc.py
+  scripts/plot_arm_voltage.py
+  scripts/prepare_real_arm_session.py
   scripts/gazebo_pick_task.py
   scripts/course_robot_state.py
   scripts/course_rgbd.py
+  scripts/course_controller_startup.py
+  scripts/course_gimbal.py
+  scripts/course_camera_debug.py
   scripts/course_manipulation.py
   scripts/full_course_mission.py
   scripts/click_to_nav_goal.py
@@ -149,5 +215,23 @@ install(PROGRAMS
   scripts/generate_traffic_assets.py
   DESTINATION share/${PROJECT_NAME}/scripts)
 install(FILES model_manifest.json README.md DESTINATION share/${PROJECT_NAME})
+install(FILES Docs/arm_real/README.md DESTINATION share/${PROJECT_NAME}/Docs/arm_real)
+
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(course_center_grid_check tests/course_center_grid_check.cpp)
+  ament_target_dependencies(course_center_grid_check nav2_core nav2_costmap_2d pluginlib)
+  add_test(NAME course_center_grid COMMAND course_center_grid_check)
+  set_tests_properties(course_center_grid PROPERTIES TIMEOUT 35
+    ENVIRONMENT "ROS_DOMAIN_ID=193;ROS_LOCALHOST_ONLY=1")
+  add_executable(course_navigation_requests_check tests/course_navigation_requests_check.cpp)
+  target_compile_features(course_navigation_requests_check PRIVATE cxx_std_17)
+  ament_target_dependencies(course_navigation_requests_check behaviortree_cpp_v3 nav2_behavior_tree
+    nav2_util nav2_msgs nav_msgs rclcpp rclcpp_action)
+  add_test(NAME course_navigation_requests
+    COMMAND course_navigation_requests_check $<TARGET_FILE:tony_course_requests_bt>)
+  set_tests_properties(course_navigation_requests PROPERTIES TIMEOUT 65
+    ENVIRONMENT "ROS_DOMAIN_ID=191;ROS_LOCALHOST_ONLY=1")
+endif()
 
 ament_package()

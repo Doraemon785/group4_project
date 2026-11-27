@@ -1,6 +1,22 @@
 """Derive Gazebo's force-actuated model from the canonical collision geometry."""
 import xml.etree.ElementTree as ET
 from .description import ARM_JOINTS, mock_descriptions
+from .geometry import GIMBAL_AXES, moving_gimbal_joints
+
+
+GIMBAL_JOINTS = tuple(GIMBAL_AXES)
+
+
+def add_gimbal(robot, config):
+    for joint, mass in zip(moving_gimbal_joints(robot), (.06, .10)):
+        ET.SubElement(joint, 'limit', lower=str(-config['angle_limit']), upper=str(config['angle_limit']),
+                      effort='1', velocity=str(config['rate_limit']))
+        ET.SubElement(joint, 'dynamics', damping='.05')
+        child = robot.find(f"link[@name='{joint.find('child').get('link')}']")
+        inertial = ET.SubElement(child, 'inertial')
+        ET.SubElement(inertial, 'mass', value=str(mass))
+        ET.SubElement(inertial, 'inertia', ixx='.0001', iyy='.0001', izz='.0001',
+                      ixy='0', ixz='0', iyz='0')
 
 
 def pick_descriptions(urdf_text, srdf_text, config, controllers_file, mobile=False):
@@ -19,14 +35,22 @@ def pick_descriptions(urdf_text, srdf_text, config, controllers_file, mobile=Fal
     # Two real effort-controlled fingers; no kinematic SetPosition mimic shortcut.
     right=robot.find("joint[@name='right_finger']")
     right.remove(right.find('mimic'))
+    if 'finger_min' in config:
+        # The narrow field shaft needs a slightly smaller simulated opening.
+        # Only the field Gazebo model supplies this override.
+        robot.find("joint[@name='left_finger']/limit").set('lower', str(config['finger_min']))
+        right.find('limit').set('upper', str(-config['finger_min']))
+    gimbal = GIMBAL_JOINTS if 'gimbal' in config else ()
+    if gimbal:
+        add_gimbal(robot, config['gimbal'])
     control=ET.SubElement(robot,'ros2_control',name='GazeboPickSystem',type='system')
     hardware=ET.SubElement(control,'hardware')
     ET.SubElement(hardware,'plugin').text='gazebo_ros2_control/GazeboSystem'
     initial={**config['initial'],'right_finger':-config['initial']['left_finger']}
-    for name in (*ARM_JOINTS,'left_finger','right_finger'):
+    for name in (*ARM_JOINTS,'left_finger','right_finger',*gimbal):
         joint=ET.SubElement(control,'joint',name=name)
         is_arm=name in ARM_JOINTS
-        ET.SubElement(joint,'command_interface',name='position_pid' if is_arm else 'effort')
+        ET.SubElement(joint,'command_interface',name='position_pid' if is_arm or name in gimbal else 'effort')
         if is_arm:
             kp,kd={'waist':(100.,1.),'shoulder':(200.,2.),'elbow':(100.,1.),'wrist_angle':(50.,.5)}[name]
             # The mobile chassis cannot absorb the fixed-demo derivative chatter.
@@ -35,8 +59,11 @@ def pick_descriptions(urdf_text, srdf_text, config, controllers_file, mobile=Fal
             for key,value in {'pos_kp':kp,'pos_ki':0.,'pos_kd':kd,
                               'pos_max_integral_error':0.,'pos_min_integral_error':0.}.items():
                 ET.SubElement(joint,'param',name=key).text=str(value)
+        if name in gimbal:
+            ET.SubElement(joint, 'param', name='pos_kp').text='4.0'
+            ET.SubElement(joint, 'param', name='pos_kd').text='.02'
         pos=ET.SubElement(joint,'state_interface',name='position')
-        ET.SubElement(pos,'param',name='initial_value').text=str(initial[name])
+        ET.SubElement(pos,'param',name='initial_value').text=str(initial.get(name,0.))
         ET.SubElement(joint,'state_interface',name='velocity')
         ET.SubElement(joint,'state_interface',name='effort')
     gazebo=ET.SubElement(robot,'gazebo')

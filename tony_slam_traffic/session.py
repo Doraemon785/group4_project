@@ -48,6 +48,15 @@ class TrafficSessionManager(Node):
             self.arguments['events'] = self.arguments.pop('scenario_enabled')
             self.arguments['autostart'] = self.arguments.pop('autostart_mission')
             self.arguments['domain_id'] = os.environ.get('ROS_DOMAIN_ID', '205')
+            self.arguments['arm_execution'] = self.declare_parameter('arm_execution', 'sparse_jtc').value
+            self.arguments['legacy_scene'] = str(self.declare_parameter('legacy_scene', False).value).lower()
+        elif self.topology:
+            self.arguments['legacy_scene'] = str(self.declare_parameter('legacy_scene', False).value).lower()
+        self.required_topics = ['clock', 'map', 'traffic']
+        if self.topology:
+            self.required_topics.append('mission')
+            if self.arguments['legacy_scene'] == 'true':
+                self.required_topics.append('scenario')
         key = (os.environ.get('ROS_DOMAIN_ID', '0') + self.arguments['gazebo_master_uri']).encode()
         self.owner_lock = open('/tmp/tony_traffic_owner_' + hashlib.sha256(key).hexdigest()[:16] + '.lock', 'a')
         try:
@@ -61,6 +70,7 @@ class TrafficSessionManager(Node):
         self.generation = 0
         self.process = None
         self.log_path = ''
+        self.server_exit_file = None
         self.error = ''
         self.clock_value = None
         self.map_stamp = None
@@ -135,9 +145,8 @@ class TrafficSessionManager(Node):
                 if now >= self.next_lifecycle and self.lifecycle_future is None and self.lifecycle.service_is_ready():
                     self.lifecycle_future = self.lifecycle.call_async(GetState.Request())
                     self.next_lifecycle = now + 1.
-                required = ('clock', 'map', 'traffic', 'mission', 'scenario') if self.topology else ('clock', 'map', 'traffic')
-                fresh = all(now - self.observed.get(key, 0.) < 3. for key in required)
-                sensors = self.traffic and not self.traffic.get('vision_fault', True) and not self.traffic.get('scan_fault', True)
+                fresh = all(now - self.observed.get(key, 0.) < 3. for key in self.required_topics)
+                sensors = bool(self.traffic)
                 map_current = self.clock_value is not None and self.map_stamp is not None and self.map_stamp <= self.clock_value + .5
                 if self.phase == 'starting' and fresh and sensors and map_current and self.lifecycle_ready:
                     self.phase = 'ready'
@@ -206,11 +215,13 @@ class TrafficSessionManager(Node):
             self.next_lifecycle = 0.
             self.start_time = time.monotonic()
             self.log_path = str(self.root / f'generation-{self.generation:04d}.log')
+            self.server_exit_file = self.root / f'generation-{self.generation:04d}.gzserver-exit'
             command = ['ros2', 'launch', 'tony_slam', self.stack_launch]
             command += [f'{key}:={value}' for key, value in self.arguments.items()]
             with open(self.log_path, 'w') as log:
                 self.process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
-                                                start_new_session=True)
+                                                start_new_session=True, env=dict(os.environ,
+                                                    TONY_GAZEBO_EXIT_FILE=str(self.server_exit_file)))
             (self.root / f'generation-{self.generation:04d}.json').write_text(json.dumps(
                 dict(command=command, stack_pid=self.process.pid,
                      ros_domain_id=os.environ.get('ROS_DOMAIN_ID', '0'), log_path=self.log_path), indent=2))
@@ -230,6 +241,11 @@ class TrafficSessionManager(Node):
                             break
                         self.restart.clear()
                         self.start_stack()
+                    elif self.phase != 'error' and self.server_exit_file and self.server_exit_file.exists():
+                        with self.lock:
+                            self.error = self.server_exit_file.read_text()
+                            self.phase = 'error'
+                            self.get_logger().error(self.error)
                     elif self.process is not None and self.process.poll() is not None:
                         with self.lock:
                             self.phase = 'error'

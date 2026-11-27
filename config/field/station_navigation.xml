@@ -1,0 +1,22 @@
+<root main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <PipelineSequence name="TrackPathWhileValid">
+      <RateController hz="1.0">
+        <Fallback name="KeepPathOrPlan">
+          <ReactiveSequence>
+            <Inverter><GlobalUpdatedGoal/></Inverter>
+            <CoursePathStillFree path="{path}"/>
+          </ReactiveSequence>
+          <CourseComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+        </Fallback>
+      </RateController>
+      <RecoveryNode number_of_retries="1" name="TrackGlobalPath">
+        <CourseFollowPath path="{path}" controller_id="FollowPath"/>
+        <Sequence name="RecoverTracking">
+          <CourseClearLocal service_name="local_costmap/clear_entirely_local_costmap"/>
+          <CourseComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+        </Sequence>
+      </RecoveryNode>
+    </PipelineSequence>
+  </BehaviorTree>
+</root>

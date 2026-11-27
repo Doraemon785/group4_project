@@ -157,34 +157,32 @@ automatic mission progression; a manual navigation goal also interrupts the
 mission. **复位整个测试** recreates the mission and scenario along with the
 whole simulation. The right RViz continues to show native SLAM output.
 
-`config/topological_route.yaml` contains only ordered outer-boundary corner
-relations and the observed START. It contains no surveyed positions or course
-lengths. A single `topological_mission` node consumes the evolving map/TF,
-extracts local wall structure internally, and generates short observed-free
-Nav2 goals. Recent `/scan_slam` returns supplement wall segments when a wall
+`config/field_topological_route.yaml` describes the new field's ordered
+outer corners and each leg's semantic landmarks. It contains no surveyed
+positions or course lengths. The legacy route is in `config/topological_route.yaml`.
+A single `topological_mission` node consumes the evolving map/TF,
+extracts local wall structure internally, and sends a fixed Nav2 destination for each observed corner. While the next corner is unmapped, it sends a destination at the observed end of that leg. Recent `/scan_slam` returns supplement wall segments when a wall
 is cropped or missing at an occupancy-grid edge; they never paint the map.
 The task-specific Nav2 configuration prohibits unknown-space planning. Its
-global costmap uses the live SLAM map; its local costmap uses current lidar
-and inflation in odom, avoiding duplicate locally misaligned SLAM walls. No
+global costmap uses the live SLAM map. The local costmap uses current lidar
+and inflation in odom, avoiding duplicate locally misaligned SLAM walls.
+On the new field, both costmaps also use RGB-D observations to mark obstacles
+below the laser plane, including the pedestals. No
 Gazebo model, scene dimensions, fixture positions or truth pose is an input
-to this robot node. Physical clearance/lookahead settings are in
+to this robot node. The preferred endpoint offset from the wall and the autostart setting are in
 `config/topological_control.yaml`.
 
 The supported mission is the supplied course topology: an initially right-side
 outer boundary, four ordered left turns, then return to the observed START.
-The node stops on uncertain structure rather than treating unknown map edges
-as walls. This is not a general building exploration or semantic room-recognition
+Missing structure can delay selection of the next destination. An accepted navigation goal continues until Nav2 returns a result or a task takes over. This is not a general building exploration or semantic room-recognition
 system. The final start pose and original nearby occupied structure are both
 checked; a failed/finished/canceled task requires full reset before another lap.
 
-The independent test-only `course_event_scheduler` knows the actual simulation
-geometry and reads `config/course_events.yaml`. STOP belongs to the edge after
-corner 1, the red/green sphere to the edge after corner 3. Both initially are
-absent. Each appears halfway from its actual preceding corner to its selected
-physical placement. Camera-confirmed standstill starts a 5 s simulation-time
-hold. STOP is removed; the red sphere becomes green for 1.5 s and disappears.
-Existing perception alone releases the traffic locks. Scenario truth is never
-fed to the robot's mission, SLAM, or traffic policy.
+In the new field, STOP and lights may be placed or removed from the Traffic
+Test panel at any time. A STOP detection pauses base movement until a healthy
+frame confirms that the sign is gone. Red pauses movement until green is
+confirmed. Neither event is required to advance the route. The old automatic
+fixture sequence is available with `legacy_scene:=true`.
 
 Headless/scaled checks use the same symbolic route:
 
@@ -196,7 +194,8 @@ ROS_DOMAIN_ID=95 ROS_LOCALHOST_ONLY=1 python3 tests/topological_scenario_check.p
 ```
 
 `scene_scale_x`/`scene_scale_y` change only the simulator and fixture geometry.
-Use `scenario_enabled:=true` and add `--events` to validate traffic events.
+The legacy halfway-trigger check (`--events`) requires `legacy_scene:=true`
+and `scenario_enabled:=true`.
 `autostart_mission:=true` is available for unattended launches. Standalone robot
 entry `topological_navigation.launch.py` has no fixture scheduler unless
 `traffic_test:=true` is explicitly requested. ROS Trigger services are
@@ -305,9 +304,42 @@ The default Gazebo master is `http://127.0.0.1:11349`.
 
 ## Scene and collision inspection
 
-`gazebo/course_world.sdf` and `config/course_scene.yaml` describe the course.
-The START corridor is 0.710 m wide; image-derived wall height is 0.662 m.
-The robot starts near (-1.901803, 3.055563), facing west.
+`gazebo_course.launch.py` and `slam_navigation.launch.py` default to the
+three-obstacle field defined in `config/field_scene.yaml`. Its interior is
+4.235 × 5.34 m. At default scale, the east and west driving aisles beside
+the two lower obstacles each have 0.865 m clear width. The closed walls and three obstacles stand 0.6413 m above
+the floor, 0.15 m above the robot in its default pose. The robot starts near
+(1.21, 1.73), facing west.
+
+```bash
+ros2 launch tony_slam gazebo_course.launch.py show_collisions:=false
+```
+
+The pickup pedestal at the upper left is 155 mm in diameter and 56 mm high.
+It holds the yellow workpiece exported from `物块.slvs`. The STL is centered
+and converted from millimeters to meters. Its dynamic collision model uses
+two plates and a center shaft matching the CAD model. The placement pedestal
+at the bottom has the same diameter and height as the pickup pedestal.
+STOP and signal locations are stored
+in the scene configuration. The traffic test panel can place the test props.
+
+`topological_test.launch.py` uses the new field by default. Starting in the
+northeast while facing west, it follows the north, west, south and east
+boundary segments and returns to the observed start. The north leg lists
+pickup and the south leg lists placement. Traffic signs can appear on any leg.
+The planned landmarks for the active leg are
+published in `/mission/state`. The pickup and placement labels describe
+the route. They do not trigger a grasp or release in this navigation test.
+
+Use `full_course_test.launch.py` for the new field with a mobile arm. The
+task uses the top marker to select a pickup face and fits the bowl center
+from RGB-D without assuming that the bowl is centered on the black tape.
+It stores the latest observations in odom and uses odometry for the final
+approach after the target leaves view. RViz displays these observations and
+the docking pose. `config/field_task.yaml` contains the two trial docking
+distances and candidate open-loop arm angles in radians. These are
+simulation calibration inputs. Use `legacy_scene:=true` for the previous
+box manipulation and parking experiment.
 `urdf/robot.urdf` is the single robot description: visuals, reviewed collision
 geometry, inertia and joints live together. Gazebo and the navigation footprint
 read its collision tags directly. `robot.srdf` remains the separate planning
@@ -339,42 +371,14 @@ Geometry assets and their provenance remain in `urdf/`,
 local archives excluded by `.gitignore` and by explicit package install lists.
 They are not runtime inputs. Repository history preserves earlier resources.
 
-## Continuous topology tracking and observation
+## Topology destinations and Nav2 execution
 
-The topology mission selects `config/topological_navigation.xml` for one public
-NavigateToPose action. The installed Nav2 GoalUpdater consumes `/goal_update`
-and replans at 2 Hz while FollowPath/RPP continues tracking. The task evaluates
-observations at 4 Hz and moves its horizon after 0.12 m of target change.
-This avoids terminal braking at every intermediate straight-line target.
-Corner heading transitions, traffic holds and the final START pose still
-require appropriate slowing or stopping. Ordinary clicked goals retain the
-stock terminal behavior tree.
-
-`config/topological_control.yaml` sets the task horizon (0.45–0.95 m), bounded
-by measured forward obstacle distance. This is separate from RPP's existing
-velocity-scaled carrot and obstacle-based speed regulation. No controller is
-reimplemented. A traffic resume uses the latest rolling target rather than the
-original action's now-obsolete pose.
-
-The small BehaviorTree.CPP `TopologyGuard` plugin bridges fresh mission
-permissions into Nav2's existing planner, controller, Spin, Wait and BackUp
-nodes. Geometry uncertainty first halts navigation, then after 1.5 s permits
-a checked 0.35 rad observation and return. Continued uncertainty can permit
-0.10 m of backup at 0.04 m/s. At most two observation cycles and a 35 s
-uncertainty deadline are allowed. Rear unknown space or a blocked swept
-footprint prevents backup. Traffic holds suspend recovery; cancellation
-halts the entire tree. Missing mission heartbeat expires after 0.8 s and cancels
-the active motion, followed by native acceleration-limited braking.
-
-The topology launch projects all reviewed collision meshes through the same
-zero-joint transforms frozen by the simulator and computes a conservative
-convex XY footprint, including the extended arm and bumper. Both Nav2
-costmaps use this polygon; RPP and recovery behaviors consume it for collision
-checks. Task recovery permissions also check filled polygon sweeps against
-known-free map cells and fresh raw laser hits. RViz shows the resulting outline.
-The current projection reaches x=0.3292 m forward of base_link. If arm motion
-is introduced, replace the frozen projection with joint-state-driven updates
-before moving those joints during navigation.
+The mission sends an ordinary fixed `NavigateToPose` request for each destination.
+Nav2 owns the global path, replanning, RPP tracking and recovery. Traffic holds
+pause navigation through the action proxy and resume with the same destination.
+The mission confirms a corner on Nav2 success and submits the recorded start
+as the final destination. The full course publishes its measured footprint to
+both costmaps while travelling and switches to the chassis outline for workcell operations.
 
 Gazebo's encoder plugin reports the magnitude of forward speed even during
 reverse travel. `signed_wheel_odometry` preserves its pose, stamps and

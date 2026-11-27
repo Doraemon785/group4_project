@@ -1,5 +1,6 @@
 """Conservative XY projection of the frozen simulation's actual URDF collisions."""
 from pathlib import Path
+import math
 import struct
 import xml.etree.ElementTree as ET
 import cv2
@@ -69,6 +70,12 @@ def projected_footprint(share):
     return points[ConvexHull(points).vertices]
 
 
+def padded_radius(vertices, padding):
+    """Outer radius about base_link, including Nav2's per-axis footprint padding."""
+    padded = vertices + np.sign(vertices) * padding
+    return float(np.linalg.norm(padded, axis=1).max())
+
+
 def swept_free(grid, polygon, position, angle, laser_points, turn=0., travel=0., padding=.015):
     """Known-free filled polygon sweep plus current, unfiltered laser obstacles."""
     count = max(2, int(abs(turn)/.035)+1, int(abs(travel)/.02)+1)
@@ -93,3 +100,14 @@ def swept_free(grid, polygon, position, angle, laser_points, turn=0., travel=0.,
             if np.any(np.all(cross >= -padding*np.linalg.norm(edge, axis=1), axis=1)):
                 return False
     return True
+
+def outline_path_free(grid, polygon, position, yaw, target, final_yaw):
+    """Check the oriented footprint during entry turn, translation and exit turn."""
+    delta = np.asarray(target) - position
+    distance = np.linalg.norm(delta)
+    bearing = math.atan2(delta[1], delta[0]) if distance > 1e-9 else yaw
+    def turn(start, end):
+        return math.atan2(math.sin(end-start), math.cos(end-start))
+    return (swept_free(grid, polygon, position, yaw, (), turn=turn(yaw, bearing))
+            and swept_free(grid, polygon, position, bearing, (), travel=distance)
+            and swept_free(grid, polygon, target, bearing, (), turn=turn(bearing, final_yaw)))

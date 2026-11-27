@@ -76,6 +76,10 @@ public:
     cancel_ = new QPushButton(QString::fromUtf8("取消任务"));
     auto * actions = new QHBoxLayout;actions->addWidget(start_);actions->addWidget(cancel_);
     toolbar->addLayout(actions);
+    session_error_ = new QLabel;
+    session_error_->setWordWrap(true);
+    session_error_->hide();
+    toolbar->addWidget(session_error_);
     mission_ = new QLabel;mission_->setWordWrap(true);layout->addWidget(mission_);
     scenario_ = new QLabel;scenario_->setWordWrap(true);layout->addWidget(scenario_);
     course_ = new QLabel;course_->setWordWrap(true);course_->hide();layout->addWidget(course_);
@@ -194,8 +198,10 @@ public:
           if (!self) {return;}
           auto phase=data["phase"].toString();
           self->reset_available_=phase=="ready" || phase=="error";
+          self->session_error_->setVisible(phase=="error");
           if(phase=="error") {
-            self->resetting_=false;self->status_->setText(data["error"].toString());
+            self->resetting_=false;
+            self->session_error_->setText(data["error"].toString());
           }
           self->reset_->setText(QString::fromUtf8(phase=="starting" ? "启动中…" :
             phase=="stopping" ? "正在复位…" : "复位整个测试"));
@@ -278,7 +284,7 @@ private:
   bool mission_active_{false},mission_ready_{false},mission_idle_{true},full_course_{false};
   QPushButton * reset_;
   QPushButton * start_;QPushButton * cancel_;QLabel * mission_;QLabel * scenario_;QLabel * course_;
-  QCheckBox * stop_;QCheckBox * light_;QComboBox * color_;QLabel * state_;QLabel * status_;
+  QCheckBox * stop_;QCheckBox * light_;QComboBox * color_;QLabel * state_;QLabel * status_;QLabel * session_error_;
   rclcpp::Node::SharedPtr node_;
   Client::SharedPtr stop_client_,light_client_,color_client_;
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr reset_client_;

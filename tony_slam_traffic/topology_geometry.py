@@ -32,6 +32,29 @@ class Segment:
         return float(np.linalg.norm(self.second-self.first))
 
 
+class CenterCostmap:
+    """Final axis-aligned Nav2 master grid, in map coordinates (raw uint8 costs)."""
+    def __init__(self, costs, resolution, origin):
+        self.costs = costs
+        self.resolution = resolution
+        self.origin = np.asarray(origin)
+
+    def cells(self, points):
+        return np.floor((np.atleast_2d(points) - self.origin) / self.resolution).astype(int)
+
+    def centers(self, points):
+        return self.origin + (self.cells(points) + .5) * self.resolution
+
+    def free(self, points):
+        cells = self.cells(points)
+        x, y = cells.T
+        inside = (x >= 0) & (x < self.costs.shape[1]) & (y >= 0) & (y < self.costs.shape[0])
+        free = np.zeros(len(cells), dtype=bool)
+        # Same threshold as CoursePathStillFree; field Smac disallows unknown.
+        free[inside] = self.costs[y[inside].astype(int), x[inside].astype(int)] < 253
+        return free
+
+
 class ObservedGrid:
     def __init__(self, grid, resolution, origin, origin_yaw=0.):
         self.grid = np.asarray(grid, dtype=np.int16)
@@ -84,14 +107,48 @@ class ObservedGrid:
         values[good] = self.clearance[cells[good, 1], cells[good, 0]]
         return values
 
+    def observed_destinations(self, points, radius):
+        """The goal disk must fit inside explicit SLAM free cells, including at map edges."""
+        centers = ((np.atleast_2d(points) - self.origin) @ self.rotation) / self.resolution
+        height, width = self.grid.shape
+        r = radius / self.resolution
+        valid = np.zeros(len(centers), dtype=bool)
+        for i, (x, y) in enumerate(centers):
+            if not (r < x < width - r and r < y < height - r):
+                continue
+            x0, x1 = math.ceil(x - r) - 1, math.floor(x + r)
+            y0, y1 = math.ceil(y - r) - 1, math.floor(y + r)
+            rows, cols = np.nonzero(self.grid[y0:y1+1, x0:x1+1] != 0)
+            # Distance to the nearest point of each non-free cell (including its edges).
+            dx = np.maximum(np.abs(cols + x0 + .5 - x) - .5, 0.)
+            dy = np.maximum(np.abs(rows + y0 + .5 - y) - .5, 0.)
+            valid[i] = not np.any(dx*dx + dy*dy <= r*r)
+        return valid
+
+    def goal_candidates(self, targets, radius, costmap, excluded=()):
+        valid = self.observed_destinations(targets, radius)
+        if costmap is not None:
+            # Smac plans to the grid center even if the requested pose lies off-center.
+            valid &= self.observed_destinations(costmap.centers(targets), radius)
+            valid &= costmap.free(targets)
+            if excluded:
+                cells = costmap.cells(targets)
+                for rejected in costmap.cells(excluded):
+                    valid &= np.any(cells != rejected, axis=1)
+        return valid
+
     def reachable_straight(self, position, target, radius):
         length = np.linalg.norm(target-position)
         count = max(3, int(length/(self.resolution*.7)))
         points = position+(target-position)*np.linspace(0, 1, count)[:, None]
         return bool(np.all(self.distance(points) >= radius))
 
-    def boundary(self, position, heading, preferred, radius, lookahead):
+    def boundary(self, position, heading, preferred, radius, center_costmap=None, *, goal_radius=None, excluded=()):
         """Associate a right wall, then its observed connecting forward wall."""
+        envelope = radius if goal_radius is None else goal_radius
+        def eligible(targets):
+            return self.goal_candidates(targets, envelope, center_costmap, excluded)
+
         expected = direction(heading)
         right = np.array([expected[1], -expected[0]])
         candidates = []
@@ -133,9 +190,8 @@ class ObservedGrid:
             if low-.15<current_a+.25<high+.15 and b<wall_b-.18:
                 left.append(b)
         width = wall_b-max(left) if left else None
+        preferred = max(preferred, radius + .015)
         offset = min(preferred, width/2) if width is not None else preferred
-        if offset < radius+.015:
-            raise ValueError('Observed corridor has insufficient robot clearance')
         fronts = []
         for line in self.lines:
             tangent = line.tangent
@@ -158,27 +214,28 @@ class ObservedGrid:
         front = min(fronts, key=lambda value: value[0]) if fronts else None
         result = dict(forward=f, right=r, wall=wall, offset=offset, width=width,
                       heading=math.atan2(f[1], f[0]), front=front)
-        if front and front[0] <= lookahead+preferred+.20:
+        if front:
             _, intersection, normal, next_f = front
-            options = []
-            for old_offset in [offset, *np.linspace(radius+.045, preferred, 5)]:
-                for new_offset in np.linspace(radius+.045, preferred, 6):
-                    target = intersection-r*old_offset-normal*new_offset
-                    if self.reachable_straight(position, target, radius):
-                        score = abs(old_offset-offset)+.4*abs(new_offset-preferred)
-                        options.append((score, target))
-            if options:
-                result.update(kind='corner', target=min(options, key=lambda v: v[0])[1],
-                              yaw=math.atan2(next_f[1], next_f[0]))
-                return result
-        for advance in [lookahead, lookahead*.7, lookahead*.45]:
-            if front:
-                advance = min(advance, front[0]-offset)
-            if advance < .18:
-                continue
-            for extra in [0., -.04, .04, -.08]:
-                target = f*(current_a+advance)+r*(wall_b-offset+extra)
-                if self.reachable_straight(position, target, radius):
-                    result.update(kind='advance', target=target, yaw=result['heading'])
+            target = intersection-r*offset-normal*preferred
+            # Alternatives remain on the approach side of the same observed junction.
+            for candidate in (target, target-f*self.resolution, target-r*self.resolution,
+                              target-(f+r)*self.resolution):
+                if eligible(candidate)[0]:
+                    result.update(kind='corner', target=candidate, yaw=math.atan2(next_f[1], next_f[0]))
                     return result
-        raise ValueError('No locally observed free goal; waiting for geometry')
+
+        # The next junction is not mapped yet. Pick the furthest known-free
+        # destination on this observed boundary. Nav2 can reach it by any path.
+        end = wall_end - envelope
+        if front:
+            end = min(end, current_a + front[0] - preferred)
+        stations = np.arange(end, current_a + .18, -self.resolution)
+        # Sparse early scans can leave the entire preferred wall offset unexplored.
+        # Also try advancing on the current lateral line of this same topology edge.
+        for lateral in (wall_b-offset, position@r):
+            targets = stations[:, None]*f + lateral*r
+            known = targets[eligible(targets)]
+            if len(known):
+                result.update(kind='advance', target=known[0], yaw=result['heading'])
+                return result
+        raise ValueError('Waiting for an observed destination on the next topological edge')

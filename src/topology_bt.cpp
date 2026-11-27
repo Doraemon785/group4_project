@@ -19,7 +19,7 @@ public:
     rclcpp::SubscriptionOptions options; options.callback_group = group_;
     sub_ = node_->create_subscription<std_msgs::msg::UInt8>("/mission/control", 1,
       [this](std_msgs::msg::UInt8::SharedPtr msg) {
-        flags_ = msg->data; received_ = std::chrono::steady_clock::now();
+        flags_ = msg->data; received_ = node_->now().nanoseconds();
       }, options);
     pub_ = node_->create_publisher<std_msgs::msg::String>("/mission/bt_event", 20);
     getInput("mode", mode_);
@@ -40,7 +40,8 @@ private:
   {
     executor_.spin_some();
     const unsigned bit = mode_ == "navigate" ? 1 : mode_ == "observe" ? 2 : mode_ == "backup" ? 4 : 16;
-    const bool fresh = std::chrono::steady_clock::now()-received_ < std::chrono::milliseconds(800);
+    const auto age_ns = node_->now().nanoseconds() - received_;
+    const bool fresh = age_ns >= 0 && age_ns < 800000000;
     if (!fresh || !(flags_ & bit)) {
       if (started_) {halt();}
       return BT::NodeStatus::FAILURE;
@@ -66,7 +67,7 @@ private:
   rclcpp::executors::SingleThreadedExecutor executor_;
   rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr sub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_;
-  std::chrono::steady_clock::time_point received_{};
+  int64_t received_{0};
   unsigned flags_{0}; std::string mode_;
   bool started_{false}, finished_{false};
 };

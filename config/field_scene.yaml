@@ -1,0 +1,21 @@
+# Coordinates in meters, +x right and +y up in the supplied plan.
+interior_size: [4.235, 5.34]
+interior_center_x: 0.1075  # Inner wall faces at x=-2.010 and +2.225 m.
+wall_thickness: 0.08
+floor_thickness: 0.04
+# Default spawn: lidar visual/collision top is 0.4935 m from base_link.
+robot_height: 0.4913  # 0.4935 + 0.0178 (spawn) - 0.0200 (floor)
+wall_clearance: 0.15
+start_pose: [1.21, 1.73, 0.0178, 3.141592653589793]
+obstacles:
+  - {name: upper_block, center: [-0.04, 0.88], size: [0.79, 0.72]}
+  - {name: lower_left_block, center: [-0.72, -0.85], size: [0.85, 0.79]}
+  - {name: lower_right_block, center: [1.00, -0.85], size: [0.72, 0.92]}
+pickup:
+  center: [-1.86, 1.57]  # 0.15 m from west inner wall
+  diameter: 0.155
+  height: 0.056
+placement: [0.16, -2.52]  # 0.15 m from south inner wall
+traffic_locations:
+  stop: [-0.04, 1.73]
+  light: [-0.85, -1.88]

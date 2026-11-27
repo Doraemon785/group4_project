@@ -1,0 +1,5 @@
+<library path="tony_arm_real_panel">
+  <class name="tony_slam/RealArm" type="tony_slam::RealArmPanel" base_class_type="rviz_common::Panel">
+    <description>Real joint trajectory execution enable, heartbeat and stop.</description>
+  </class>
+</library>

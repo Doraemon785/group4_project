@@ -9,14 +9,13 @@ import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor, ExternalShutdownException
 from rclpy.node import Node
-from rclpy.clock import Clock, ClockType
 from ament_index_python.packages import get_package_share_directory
 from gazebo_msgs.srv import GetModelList, GetEntityState, SpawnEntity, DeleteEntity
 from geometry_msgs.msg import PointStamped
 from std_srvs.srv import SetBool
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
-from .common import latched, publish_json
+from .common import ros_seconds, latched, publish_json
 from .props import marker_sdf
 
 
@@ -56,14 +55,20 @@ class TrafficTestScene(Node):
             # moving-robot map/world round trip for physical fixture placement.
             self.create_subscription(PointStamped,'/traffic/test/place_'+kind+'_world',
                 lambda point,k=kind:self.place_world(k,point),10)
-        self.create_timer(.5,self.publish,clock=Clock(clock_type=ClockType.STEADY_TIME))
+        self.create_timer(.5,self.publish)
 
     def call(self,client,request):
-        if not client.wait_for_service(timeout_sec=1):
-            raise RuntimeError('Service unavailable: '+client.srv_name)
+        deadline = ros_seconds(self) + 1.
+        while not client.service_is_ready():
+            if not rclpy.ok() or ros_seconds(self) >= deadline:
+                raise RuntimeError('Service unavailable: '+client.srv_name)
+            time.sleep(.02)
         done = threading.Event(); future=client.call_async(request)
         future.add_done_callback(lambda _:done.set())
-        if not done.wait(12):raise RuntimeError('Timed out: '+client.srv_name)
+        deadline = ros_seconds(self) + 12.
+        while not done.wait(.02):
+            if not rclpy.ok() or ros_seconds(self) >= deadline:
+                raise RuntimeError('Timed out: '+client.srv_name)
         response=future.result()
         if response is None or not response.success:
             raise RuntimeError(getattr(response,'status_message','Gazebo operation failed'))
@@ -82,8 +87,8 @@ class TrafficTestScene(Node):
     def sync_gui(self):
         if not self.get_parameter('require_gui_confirmation').value:return
         physical={n for n in self.call(self.models,GetModelList.Request()).model_names if n.startswith('traffic_test_')}
-        deadline=time.monotonic()+6
-        while time.monotonic()<deadline:
+        deadline=ros_seconds(self)+6
+        while ros_seconds(self)<deadline:
             visual=set(self.call(self.gui_models,GetModelList.Request()).model_names)
             for name in visual-physical:
                 self.call(self.gui_delete,DeleteEntity.Request(name=name))

@@ -1,0 +1,64 @@
+--- a/node_2d.cpp
++++ b/node_2d.cpp
+@@ -141,6 +141,15 @@
+     }
+ 
+     if (NeighborGetter(index, neighbor)) {
++      if (parent.x != child.x && parent.y != child.y) {
++        const auto width = collision_checker->getCostmap()->getSizeInCellsX();
++        if (collision_checker->inCollision(getIndex(child.x, parent.y, width), traverse_unknown) ||
++          collision_checker->inCollision(getIndex(parent.x, child.y, width), traverse_unknown))
++        {
++          continue;
++        }
++      }
++      // Read the destination last: isNodeValid caches its cost for A*.
+       if (neighbor->isNodeValid(traverse_unknown, collision_checker) && !neighbor->wasVisited()) {
+         neighbors.push_back(neighbor);
+       }
+--- a/smoother.cpp
++++ b/smoother.cpp
+@@ -139,6 +139,8 @@
+     }
+ 
+     for (unsigned int i = 1; i != path_size - 1; i++) {
++      const auto previous = new_path.poses[i];
++      double displacement = 0.;
+       for (unsigned int j = 0; j != 2; j++) {
+         x_i = getFieldByDim(path.poses[i], j);
+         y_i = getFieldByDim(new_path.poses[i], j);
+@@ -149,19 +151,29 @@
+         // Smooth based on local 3 point neighborhood and original data locations
+         y_i += data_w_ * (x_i - y_i) + smooth_w_ * (y_ip1 + y_m1 - (2.0 * y_i));
+         setFieldByDim(new_path.poses[i], j, y_i);
+-        change += abs(y_i - y_i_org);
++        displacement += abs(y_i - y_i_org);
+       }
+ 
+       // validate update is admissible, only checks cost if a valid costmap pointer is provided
+       float cost = 0.0;
+       if (costmap) {
+-        costmap->worldToMap(
+-          getFieldByDim(new_path.poses[i], 0),
+-          getFieldByDim(new_path.poses[i], 1),
+-          mx, my);
++        // Keep each smoothed vertex in its searched cell. Adjacent raw cells
++        // and both side cells of every raw diagonal were checked during A*.
++        unsigned int raw_x, raw_y;
++        const auto & raw = path.poses[i].pose.position;
++        const auto & candidate = new_path.poses[i].pose.position;
++        if (!costmap->worldToMap(raw.x, raw.y, raw_x, raw_y) ||
++          !costmap->worldToMap(candidate.x, candidate.y, mx, my) || mx != raw_x || my != raw_y ||
++          candidate.x <= costmap->getOriginX() + mx * costmap->getResolution() ||
++          candidate.y <= costmap->getOriginY() + my * costmap->getResolution())
++        {
++          new_path.poses[i] = previous;
++          continue;
++        }
+         cost = static_cast<float>(costmap->getCost(mx, my));
+       }
+ 
++      change += displacement;
+       if (cost > MAX_NON_OBSTACLE && cost != UNKNOWN) {
+         RCLCPP_DEBUG(
+           rclcpp::get_logger("SmacPlannerSmoother"),

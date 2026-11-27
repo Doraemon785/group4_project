@@ -1,0 +1,5 @@
+<library path="tony_envelope_clearance">
+  <class type="tony_slam::EnvelopeClearanceLayer" base_class_type="nav2_costmap_2d::Layer">
+    <description>Exclude the inflated obstacle region and the full live footprint radius from center paths.</description>
+  </class>
+</library>

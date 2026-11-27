@@ -18,15 +18,16 @@ def setup(_context):
     mapping = Path(get_package_share_directory('slam_toolbox'))
     rviz_env = native_gui_environment(_context.environment)
 
-    def include(path, arguments):
+    def include(path, arguments, condition=None):
         return IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(path)),
-            launch_arguments=arguments.items())
+            launch_arguments=arguments.items(), condition=condition)
 
     return [
         include(share / 'launch/gazebo_course.launch.py', {
             'dynamic': 'true', 'enable_imu': 'true',
             'mobile_arm': LaunchConfiguration('mobile_arm'),
+            'world': LaunchConfiguration('world'),
             **{key:LaunchConfiguration(key) for key in ['robot_x','robot_y','robot_yaw']},
             'gui': LaunchConfiguration('gui'), 'show_collisions': 'false',
             'gazebo_master_uri': LaunchConfiguration('gazebo_master_uri'),
@@ -34,7 +35,7 @@ def setup(_context):
             'initial_stop': LaunchConfiguration('initial_stop'),
             'scene_scale_x': LaunchConfiguration('scene_scale_x'),
             'scene_scale_y': LaunchConfiguration('scene_scale_y'),
-        }),
+        }, IfCondition(LaunchConfiguration('start_gazebo'))),
         Node(package='tony_slam', executable='reset_safe_ekf_node',
              name='ekf_filter_node',
              parameters=[str(share / 'config/ekf.yaml')], output='screen'),
@@ -56,7 +57,9 @@ def setup(_context):
         })]),
         *[Node(package='tony_slam', executable=name+'.py',
                parameters=[str(share / 'config/traffic.yaml'),
-                           {'course_control':ParameterValue(LaunchConfiguration('mobile_arm'),value_type=bool)}], output='screen')
+                           {'course_control':ParameterValue(LaunchConfiguration('mobile_arm'),value_type=bool)},
+                           *([{'stop_clear_seconds':ParameterValue(LaunchConfiguration('stop_clear_seconds'),value_type=float)}]
+                             if name == 'traffic_supervisor' else [])], output='screen')
           for name in ['front_marker_detector','slam_scan_filter','traffic_supervisor','traffic_velocity_gate']],
         Node(package='tony_slam', executable='traffic_test_scene.py',
              parameters=[str(share/'config/traffic.yaml'),
@@ -80,13 +83,16 @@ def setup(_context):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('gui', default_value='true'),
+        DeclareLaunchArgument('start_gazebo', default_value='true'),
         DeclareLaunchArgument('mobile_arm', default_value='false'),
-        DeclareLaunchArgument('robot_x',default_value='-1.901803'),
-        DeclareLaunchArgument('robot_y',default_value='3.055563'),
-        DeclareLaunchArgument('robot_yaw',default_value='3.141593'),
+        DeclareLaunchArgument('world',default_value=''),
+        DeclareLaunchArgument('robot_x',default_value=''),
+        DeclareLaunchArgument('robot_y',default_value=''),
+        DeclareLaunchArgument('robot_yaw',default_value=''),
         DeclareLaunchArgument('rviz', default_value='true'),
         DeclareLaunchArgument('traffic_test', default_value='false'),
         DeclareLaunchArgument('initial_stop', default_value='false'),
+        DeclareLaunchArgument('stop_clear_seconds', default_value='0.5'),
         DeclareLaunchArgument('scene_scale_x', default_value='1.0'),
         DeclareLaunchArgument('scene_scale_y', default_value='1.0'),
         DeclareLaunchArgument('nav2_params', default_value=str(
