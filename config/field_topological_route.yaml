@@ -2,16 +2,15 @@
 # from observed walls and corners, starting at the robot's activation pose.
 mission: three_obstacle_field
 start: observed_on_activation
+start_wall: nearest_right_obstacle
 boundary_side: right
 transitions:
   - {id: northwest_corner, detect: boundary_corner, exit: left, after_pick: true}
   - {id: southwest_corner, detect: boundary_corner, exit: left}
   - {id: southeast_corner, detect: boundary_corner, exit: left}
-  - {id: northeast_corner, detect: boundary_corner, exit: left}
 finish: revisit_observed_start
 legs:
   - {id: north, events: [pick]}
   - {id: west, events: []}
   - {id: south, events: [place]}
-  - {id: east, events: []}
   - {id: return_to_start, events: []}

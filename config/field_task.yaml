@@ -1,6 +1,7 @@
 # Geometry shared by perception and arm planning, metres.
+tape: {real_side: 0.15, sim_side: 0.222}
 bowl: {diameter: 0.155, height: 0.056}
-marker: {id: 2, black_side: 0.043, workpiece_height: 0.050}
+marker: {black_side: 0.043, workpiece_height: 0.050}
 gimbal:
   angle_limit: 1.0472
   rate_limit: 0.40
@@ -18,8 +19,10 @@ docking:
   inspection_distance: 0.62
   pickup_exit_clearance: 0.45
   position_tolerance: 0.050  # planar distance from the docking goal, pick and place
+  center_pid: [0.8, 0.3, 0.1]
   insert_speed: 0.020  # m/s, straight chassis travel with the open arm held level
-  pick_lookahead: 0.10  # distance ahead of the chassis projection on the selected face normal (m)
+  pick_control_period: 0.15  # seconds between pickup visual steering updates
+  pick_lookahead: 0.05  # distance ahead of the chassis projection on the selected face normal (m)
   pick_max_speed: 0.035
 # Simulation candidates from the URDF FK model, not measured real arm angles.
 # waist, shoulder, elbow, wrist_angle in radians.
@@ -28,6 +31,7 @@ arm:
   # Shared by spawn, empty travel and loaded travel; gripper folded low to the left.
   travel: [1.406, -1.539, 1.417, 0.901]
   pregrasp_pitch_limit_deg: 15.0  # relative to gravity-level, before insertion
+  preset_retreat_margin: 0.020  # extra gap behind the front plane before real-arm deployment (m)
   pregrasp_seed: [0, 1.69, -0.42, -1.25]
   grasp_tcp_offset: 0.010  # TCP stops this far before the stem centre.
   grasp_height_offset: 0.007

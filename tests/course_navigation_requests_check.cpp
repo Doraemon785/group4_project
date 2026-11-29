@@ -80,6 +80,9 @@ public:
         if constexpr (std::is_same_v<Action, Plan>) {
           result->path.header.frame_id = "map";
           if (outcome != Outcome::empty_path) {result->path.poses.push_back(handle->get_goal()->goal);}
+        } else if constexpr (std::is_same_v<Action, Follow>) {
+          const auto & path = handle->get_goal()->path;
+          last_endpoint_stamp = path.poses.empty() ? -1 : path.poses.back().header.stamp.sec;
         }
         if (outcome == Outcome::abort) {handle->abort(result);}
         else if (outcome == Outcome::wait_for_cancel) {active_ = handle;}
@@ -88,6 +91,7 @@ public:
   }
   std::atomic<Outcome> outcome{Outcome::succeed};
   std::atomic<int> cancel_requests{0};
+  std::atomic<int> last_endpoint_stamp{-1};
 private:
   typename rclcpp_action::Server<Action>::SharedPtr server_;
   std::shared_ptr<rclcpp_action::ServerGoalHandle<Action>> active_;
@@ -182,6 +186,13 @@ void check_remaining_path(BT::BehaviorTreeFactory & factory, BT::Blackboard::Ptr
   pub->publish(map);
   auto status = [&]() {tree.haltTree(); return tree.tickRoot();};
   wait_until([&]() {return status() == Status::SUCCESS;}, "passed obstacle triggered replan");
+  map.data[2] = 255;
+  pub->publish(map);
+  wait_until([&]() {return status() == Status::FAILURE;}, "known-only path allowed unknown");
+  tree = factory.createTreeFromText(
+    "<root main_tree_to_execute='T'><BehaviorTree ID='T'>"
+    "<CoursePathStillFree path='{path}' allow_unknown='true'/></BehaviorTree></root>", board);
+  wait_until([&]() {return status() == Status::SUCCESS;}, "exploration path rejected unknown");
   map.data[2] = 254;
   pub->publish(map);
   wait_until([&]() {return status() == Status::FAILURE;}, "new obstacle ahead did not trigger replan");
@@ -210,6 +221,7 @@ int check(const std::string & plugin)
   board->set("number_recoveries", 0);
   geometry_msgs::msg::PoseStamped goal;
   goal.header.frame_id = "map";
+  goal.header.stamp.sec = 123;
   goal.pose.position.x = 2.75;
   goal.pose.orientation.w = 1;
   board->set("goal", goal);
@@ -221,6 +233,13 @@ int check(const std::string & plugin)
   require(path.header.frame_id == "map" && path.poses.size() == 1 && path.poses[0] == goal,
     "planner result did not reach the path blackboard");
   exercise(factory, board, follow, controller, Status::SUCCESS);
+  require(controller.last_endpoint_stamp == 123, "ordinary FollowPath altered the endpoint stamp");
+  exercise(factory, board,
+    "<CourseFollowPath path='{path}' controller_id='FollowPath' latest_goal_tf='true'/>",
+    controller, Status::SUCCESS);
+  require(controller.last_endpoint_stamp == 0, "real FollowPath did not request current TF");
+  require(board->get<nav_msgs::msg::Path>("path").poses.back().header.stamp.sec == 123,
+    "FollowPath altered the original global plan");
   exercise(factory, board, "<CourseSpin spin_dist='.35' time_allowance='0'/>", spin, Status::SUCCESS);
   exercise(factory, board, "<CourseBackUp backup_dist='.1' backup_speed='.04' time_allowance='0'/>",
     backup, Status::SUCCESS);

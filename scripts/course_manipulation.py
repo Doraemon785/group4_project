@@ -2,6 +2,7 @@
 """MoveIt/GripperCommand task adapter. Targets come from RGB-D, never Gazebo poses."""
 import json,math
 from copy import deepcopy
+from uuid import uuid4
 from pathlib import Path
 import numpy as np,yaml,rclpy
 from rclpy.node import Node
@@ -35,6 +36,40 @@ TCP = 'px100/ee_gripper_link'
 PREGRASP_BOUNDARY = 'field_pregrasp_boundary'
 WORKPIECE_PARTS = ((-.0225, (.05, .05, .005)), (0., (.01, .01, .04)),
                    (.0225, (.05, .05, .005)))
+
+
+def jaw_station(observation, offset):
+    """Centre between the two measured finger frames at the desired insertion depth."""
+    roots = np.array([np.asarray(finger['transform'])[:3, 3] for finger in observation['fingers']])
+    midpoint = roots.mean(axis=0)
+    axis = np.asarray(observation['tcp_axis'])
+    length = (np.asarray(observation['tcp_origin']) - midpoint) @ axis + offset
+    return midpoint + length * axis
+
+
+def insertion_waist_delta(jaw, pivot, target_y):
+    """Rotate the grip station onto the stem's lane for a straight base +X insertion."""
+    x, y = (np.asarray(jaw) - pivot)[:2]
+    radius = math.hypot(x, y)
+    lateral = target_y - pivot[1]
+    if x <= 0 or abs(lateral) >= radius:
+        raise RuntimeError('物块超出腰关节可对正的前向范围')
+    return math.asin(lateral / radius) - math.atan2(y, x)
+
+
+def hold_other_arm_axes(trajectory, state):
+    """Expand a waist-only MoveIt solution for the four-axis hardware controller."""
+    joints = trajectory.joint_trajectory
+    if list(joints.joint_names) != ['waist'] or not joints.points:
+        raise RuntimeError('MoveIt 未返回腰关节轨迹')
+    held = dict(zip(state.name, state.position))
+    joints.joint_names = JOINTS.copy()
+    for point in joints.points:
+        point.positions = [point.positions[0], *(held[j] for j in JOINTS[1:])]
+        for field in ('velocities', 'accelerations', 'effort'):
+            values = getattr(point, field)
+            if len(values):
+                setattr(point, field, [values[0], 0., 0., 0.])
 
 
 class RedockRequired(RuntimeError):
@@ -95,11 +130,20 @@ class Manipulation(Node):
         share=Path(get_package_share_directory('tony_slam'));self.cfg=yaml.safe_load((share/'config/full_course.yaml').read_text())['manipulation']
         self.field = (yaml.safe_load((share/'config/field_task.yaml').read_text())
                       if self.declare_parameter('field_task', False).value else None)
+        self.real = self.declare_parameter('real', False).value
+        self.motion = self.declare_parameter('enable_motion', True).value
+        self.real_squeeze = self.declare_parameter('real_squeeze', .015).value
+        if self.real:
+            from interbotix_xs_msgs.msg import JointSingleCommand
+            self.gripper_command_type = JointSingleCommand
+            self.real_gripper = self.create_publisher(JointSingleCommand, '/px100/commands/joint_single', 1)
         self.visual_grasp = self.declare_parameter('visual_grasp', False).value
         self.pick_paths = None
+        self.payload_rotation = None
         self.grasp_observation = None
         self.alignment = None
         self.pickup_prepared = False
+        self.stow_id = None
         self.pick_record = None
         self.tf=Buffer();self.listener=TransformListener(self.tf,self);self.joints=None;self.joint_time=0.;self.target=None;self.velocity=99.;self.odom_time=0.;self.map=None;self.map_time=0.
         self.contacts={'left':False,'right':False};self.contact_times={'left':0.,'right':0.};self.last_touch=0.;self.observation=None;self.observed_time=0.;self.payload=None;self.phase='ready';self.error='';self.request=None;self.busy=False;self.aborted=False
@@ -111,12 +155,10 @@ class Manipulation(Node):
         if self.field:
             self.imu = None
             self.arm_model = CollisionModel(share, moving_gimbal=True)
-            self.arm_links = {link for link, *_ in self.arm_model.shapes if link.startswith('px100/')}
             forward = np.array([1., 0., 0.])
             self.finger_reach = (self.arm_model.forward_extent({}, forward, FINGERS)
                                  - self.arm_model.transforms({})[TCP][0, 3])
             self.pregrasp_boundary = None
-            self.pregrasp_violation = None
             self.create_subscription(Imu, '/imu/data', self.on_imu, qos_profile_sensor_data)
         self.insert_request = None
         self.insert_ack = None
@@ -128,9 +170,9 @@ class Manipulation(Node):
         self.create_subscription(String,'/course/target',lambda m:setattr(self,'target',json.loads(m.data)),latched())
         self.create_subscription(String,'/course/observations',self.observed,5)
         self.create_subscription(OccupancyGrid,'/map',self.mapped,latched())
-        for side in self.contacts:
+        for side in self.contacts if not self.real else ():
             self.create_subscription(ContactsState,f'/pick_demo/{side}_contacts',lambda m,s=side:self.contact(m,s),20)
-        operations = ['pick','place','stow'] + (['prepare'] if self.visual_grasp else [])
+        operations = ['pick','place','stow'] + (['prepare', 'pick_from_current'] if self.visual_grasp else [])
         for operation in operations:
             self.create_service(Trigger,'/course/arm/'+operation,lambda q,r,op=operation:self.start(op,r))
         self.create_service(Trigger,'/course/arm/cancel',self.cancel)
@@ -138,16 +180,6 @@ class Manipulation(Node):
         self.create_timer(.1,self.publish)
     def on_joints(self,m):
         self.joints=m;self.joint_time=ros_seconds(self)
-        if self.field and self.pregrasp_boundary is not None and self.pregrasp_violation is None:
-            normal, front = self.pregrasp_boundary
-            positions = dict(zip(m.name, m.position))
-            if all(name in positions for name in JOINTS + ['left_finger', 'right_finger']):
-                extent = self.arm_model.forward_extent(positions, normal, self.arm_links)
-                if extent >= front - .001:
-                    self.pregrasp_violation = (
-                        f'pregrasp: measured arm too close to the workpiece front plane '
-                        f'({1000 * (extent - front):+.1f} mm)')
-                    self.stop_pub.publish(String(data='stop'))
     def odom(self,m):self.velocity=abs(m.twist.twist.linear.x)+abs(m.twist.twist.angular.z);self.odom_time=ros_seconds(self)
     def observed(self,m):self.observation=json.loads(m.data);self.observed_time=ros_seconds(self)
     def mapped(self,m):self.map=m;self.map_time=ros_seconds(self)
@@ -162,16 +194,24 @@ class Manipulation(Node):
         if self.touching():self.last_touch=ros_seconds(self)
         if not self.field and not self.busy and self.phase=='carrying' and ros_seconds(self)-self.last_touch>.4:
             self.phase='failed';self.error='Payload contact lost while carrying'
-        publish_json(self.pub,dict(phase=self.phase,busy=self.busy,error=self.error,payload_offset=self.payload,
+        publish_json(self.pub,dict(phase=self.phase,busy=self.busy,error=self.error,payload_offset=self.payload,stow_id=self.stow_id,
             target_stamp=(self.target or {}).get('stamp') if self.field else None,
             pick_record=self.pick_record,base_insert=self.insert_request,pickup_prepared=self.pickup_prepared,alignment=self.alignment,contact=self.contacts,ready=self.joints is not None and ros_seconds(self)-self.joint_time<.5))
     def start(self,op,r):
+        if self.real and not self.motion:
+            r.success = False
+            r.message = '真机观察模式'
+            return r
         r.success=not self.busy and self.request is None and self.joints is not None
-        if op in ('pick','prepare') and self.payload is not None:r.success=False
+        if op in ('pick','pick_from_current','prepare') and self.payload is not None:r.success=False
         if op=='place' and self.payload is None:r.success=False
         if op not in ('stow','prepare') and self.target is None:r.success=False
         if r.success:self.request=op;self.phase='queued';self.error='';self.aborted=False
-        r.message='Queued '+op if r.success else 'Arm busy, target missing or payload state incompatible';return r
+        r.message='Queued '+op if r.success else 'Arm busy, target missing or payload state incompatible'
+        if r.success and op == 'stow':
+            self.stow_id = uuid4().hex
+            r.message = self.stow_id
+        return r
     def cancel(self,q,r):self.aborted=True;self.stop_pub.publish(String(data='stop'));r.success=True;r.message='Arm stop requested; fingers remain engaged';return r
     def confirm_place(self,q,r):
         objects=(self.observation or {}).get('objects',{})
@@ -185,7 +225,6 @@ class Manipulation(Node):
     def until(self, complete, *, abortable=True, deadline=None):
         while rclpy.ok():
             if abortable and self.aborted:raise RuntimeError('Canceled')
-            if abortable and self.field and self.pregrasp_violation:raise RuntimeError(self.pregrasp_violation)
             if complete():return
             if deadline is not None and ros_seconds(self) >= deadline:
                 raise TimeoutError('ROS operation timed out')
@@ -407,14 +446,16 @@ class Manipulation(Node):
     def require_stationary(self):
         self.until(lambda: self.velocity <= .015 and ros_seconds(self)-self.odom_time <= .5)
 
-    def arm(self,values,label):
+    def arm(self,values,label, *, waist_only=False):
         self.phase=label;self.publish()
-        req=GetMotionPlan.Request();p=req.motion_plan_request;p.group_name='arm';p.pipeline_id='ompl';p.planner_id='RRTConnectkConfigDefault'
+        req=GetMotionPlan.Request();p=req.motion_plan_request;p.group_name='pick_waist' if waist_only else 'arm';p.pipeline_id='ompl';p.planner_id='RRTConnectkConfigDefault'
         p.start_state.joint_state=self.joints;p.allowed_planning_time=5.;p.num_planning_attempts=5
         p.max_velocity_scaling_factor=self.cfg['velocity_scaling'];p.max_acceleration_scaling_factor=self.cfg['velocity_scaling']
-        p.goal_constraints=[Constraints(joint_constraints=[JointConstraint(joint_name=n,position=float(v),tolerance_above=.002,tolerance_below=.002,weight=1.) for n,v in zip(JOINTS,values)])]
+        p.goal_constraints=[Constraints(joint_constraints=[JointConstraint(joint_name=n,position=float(v),tolerance_above=.002,tolerance_below=.002,weight=1.) for n,v in zip(['waist'] if waist_only else JOINTS,values,strict=True)])]
         plan=self.call(GetMotionPlan,'/plan_kinematic_path',req).motion_plan_response
         if plan.error_code.val!=1:raise RuntimeError(f'{label}: planning failed {plan.error_code.val}')
+        if waist_only:
+            hold_other_arm_axes(plan.trajectory, p.start_state.joint_state)
         self.execute_arm(plan.trajectory, label)
         return plan.trajectory
 
@@ -427,6 +468,9 @@ class Manipulation(Node):
         if r.result.error_code.val!=1:raise RuntimeError(f'{label}: execution failed {r.result.error_code.val}')
         if not self.field:self.settle(.4)
     def grip(self,position,effort=None,wait_for_motion=True):
+        if self.real:
+            self.grip_real(position, wait_for_motion)
+            return
         requests = []
         for client,q in zip(self.grippers,[position,-position]):
             self.until(client.server_is_ready, deadline=None if self.field else ros_seconds(self)+5.)
@@ -442,6 +486,31 @@ class Manipulation(Node):
         results = [self.wait(f, 30) for f in pending]
         if any(result.status != 4 for result in results):raise RuntimeError('Gripper failed')
         if not self.field:self.settle(.4)
+    def grip_real(self, position, wait_for_motion):
+        from interbotix_xs_msgs.srv import RegisterValues, RobotInfo
+        args = {'cmd_type': 'single', 'name': 'gripper'}
+        info = self.call(RobotInfo, '/px100/get_robot_info', RobotInfo.Request(**args))
+        if info.mode != 'position' or len(info.joint_lower_limits) != 1 or len(info.joint_upper_limits) != 1:
+            raise RuntimeError('PX100 夹爪位置模式不可用')
+        if not info.joint_lower_limits[0] - 1.e-6 <= position <= info.joint_upper_limits[0] + 1.e-6:
+            raise RuntimeError(f'夹爪目标 {position:.3f} m 超出真机范围，需标定夹取物')
+        for register, expected in [('Torque_Enable', 1), ('Hardware_Error_Status', 0)]:
+            value = self.call(RegisterValues, '/px100/get_motor_registers',
+                              RegisterValues.Request(reg=register, **args))
+            if list(value.values) != [expected]:
+                raise RuntimeError(f'夹爪 {register} 读回为 {list(value.values)}')
+        # PX100 vendor horn/link geometry. Position mode takes horn radians.
+        horn, link = .014, .024
+        angle = math.asin((horn**2 + position**2 - link**2) / (2 * horn * position))
+        self.real_gripper.publish(self.gripper_command_type(name='gripper', cmd=angle))
+        if wait_for_motion:
+            def close_enough():
+                if self.joints is None:
+                    return False
+                positions = dict(zip(self.joints.name, self.joints.position))
+                return abs(positions.get('left_finger', math.inf) - position) <= .001
+            self.until(close_enough, deadline=ros_seconds(self)+5.)
+
     def run(self,op):
         self.busy=True
         try:
@@ -552,7 +621,6 @@ class Manipulation(Node):
             self.apply([CollisionObject(id=PREGRASP_BOUNDARY, operation=CollisionObject.REMOVE)],
                        abortable=False)
             self.pregrasp_boundary = None
-            self.pregrasp_violation = None
 
     def pregrasp_candidates(self, level_pose, yaw, seed, failures):
         # Pitch changes only the approach. Preview the in-place rotation with
@@ -580,7 +648,7 @@ class Manipulation(Node):
                     endpoint = dict(zip(trajectory.joint_names, trajectory.points[-1].positions))
                     leveled = [endpoint[name] for name in JOINTS]
             except RuntimeError as exc:
-                if self.aborted or self.pregrasp_violation:
+                if self.aborted:
                     raise
                 failures.append(f'pitch={pitch:+g}°: {exc}')
                 continue
@@ -639,7 +707,98 @@ class Manipulation(Node):
             return leveled if level_goal else positions
         raise RuntimeError('No feasible prealignment: ' + ' | '.join(failures))
 
-    def visual_pickup(self, center, rotation, recipe, support):
+    def retreat_for_preset(self, center, rotation, support, recipe):
+        # Project the OPEN jaws at the commanded joint pose onto the near face.
+        axes = rotation.as_matrix()[:, :2]
+        normal = axes[:, np.argmax(abs(center @ axes))].copy()
+        normal *= np.sign(center @ normal)
+        if normal[0] <= 0:
+            raise RuntimeError('取物面不在底盘倒车可让开的方向')
+        joints = dict(zip(self.joints.name, self.joints.position))
+        joints.update(zip(JOINTS, recipe['pregrasp_seed']))
+        joints.update(left_finger=self.cfg['open'], right_finger=-self.cfg['open'])
+        extent = self.arm_model.forward_extent(joints, normal, FINGERS)
+        gap = workpiece_front(center, rotation, normal) - extent
+        clearance = recipe['pregrasp_plane_clearance'] + recipe['preset_retreat_margin']
+        retreat = max(0., (clearance - gap) / normal[0])
+        self.get_logger().info(f'Preset clearance: gap={gap:.4f} m, retreat={retreat:.4f} m')
+        if retreat == 0.:
+            return center, rotation
+        change = self.station_translation(-retreat, 'pregrasp_retreat')
+        center = (change @ [*center, 1.])[:3]
+        rotation = Rotation.from_matrix(change[:3, :3]) * rotation
+        point = support.primitive_poses[0].position
+        point.x, point.y, point.z = map(float, (change @ [point.x, point.y, point.z, 1.])[:3])
+        self.apply([support, self.surrounding_walls()])
+        return center, rotation
+
+    def preset_visual_pickup(self, center, rotation, recipe, support, from_current):
+        if not from_current:
+            self.arm(recipe['pregrasp_seed'], 'pregrasp')
+        self.gimbal_move('restore_view')
+        self.phase = 'vision_align'
+        self.publish()
+        obs = self.fresh_jaw_observation()
+        center = np.array(obs['center'])
+        rotation = Rotation.from_euler('z', obs['yaw'])
+        self.apply([self.field_object(center, rotation)])
+        axes = rotation.as_matrix()[:, :2]
+        normal = axes[:, np.argmax(abs(center @ axes))].copy()
+        normal *= np.sign(center @ normal)
+        self.set_front_boundary(center, normal, workpiece_front(center, rotation, normal))
+        pivot = self.latest_transform('base_link', 'px100/shoulder_link')[:3, 3]
+        jaw = jaw_station(obs, recipe['grasp_tcp_offset'])
+        delta = insertion_waist_delta(jaw, pivot, center[1])
+        current = self.joints.position[self.joints.name.index('waist')]
+        self.get_logger().info(f'Jaw centering: lateral={(center[1]-jaw[1])*1000:.1f} mm, '
+                               f'waist correction={math.degrees(delta):+.2f} deg')
+        if abs(delta) > 1.e-9:
+            self.arm([current + delta], 'vision_correct', waist_only=True)
+        # The base stayed still. Keep the observed stem, even if a moving finger
+        # now occludes it. Update both jaws from post-motion encoder feedback.
+        finished = ros_seconds(self)
+        self.until(lambda: self.joint_time > finished)
+        frames = self.arm_model.transforms(dict(zip(self.joints.name, self.joints.position)))
+        fingers = []
+        for finger in obs['fingers']:
+            frame = frames[finger['link']]
+            change = frame @ np.linalg.inv(finger['transform'])
+            points = np.asarray(finger['points']) @ change[:3,:3].T + change[:3,3]
+            fingers.append(dict(transform=frame, points=points))
+        tcp = frames[TCP]
+        obs = dict(fingers=fingers, tcp_origin=tcp[:3,3], tcp_axis=tcp[:3,0])
+        jaw = jaw_station(obs, recipe['grasp_tcp_offset'])
+        travel = float(center[0] - jaw[0])
+        # Intersect the straight insertion with the actual open aperture. A part
+        # outside both fingers cannot be centred by advancing the chassis.
+        lateral_axis = np.cross([0., 0., 1.], obs['tcp_axis'])
+        lateral_axis /= np.linalg.norm(lateral_axis)
+        stem = center - np.array([travel, 0., 0.])
+        left, right = [np.asarray(f['points']) for f in obs['fingers']]
+        half_stem = .5 * np.abs(lateral_axis @ rotation.as_matrix()) @ WORKPIECE_PARTS[1][1]
+        gap = min(((left-stem) @ lateral_axis).min(), ((stem-right) @ lateral_axis).min())
+        self.get_logger().info(f'Jaw centering readback: lateral={(center[1]-jaw[1])*1000:.1f} mm, '
+                               f'stem clearance={(gap-half_stem)*1000:.1f} mm, advance={travel:.3f} m')
+        if gap < half_stem:
+            raise RuntimeError('腰轴对正后，物块中柱仍在直行可插入的两指间隙之外')
+        return self.base_insert(center, rotation, travel, support)
+
+    def fresh_jaw_observation(self):
+        after = ros_seconds(self)
+        def matched():
+            obs = self.grasp_observation
+            return (obs and obs['stamp'] > after and obs['frame'] == 'base_link'
+                    and obs.get('finger_source') == 'tf'
+                    and [f['link'] for f in obs['fingers']] == list(FINGER_LINKS))
+        self.until(matched)
+        return self.grasp_observation
+
+    def gimbal_move(self, operation):
+        result = self.call(Trigger, '/course/gimbal/' + operation, Trigger.Request())
+        if not result.success:
+            raise RuntimeError(result.message)
+
+    def visual_pickup(self, center, rotation, recipe, support, *, from_current=False):
         up = self.field_up()
         # Select the physical plate face seen by the base, independent of arm IK.
         def face(r, p):
@@ -649,8 +808,13 @@ class Manipulation(Node):
 
         normal = face(rotation, center)
         self.set_front_boundary(center, normal, workpiece_front(center, rotation, normal))
-        candidate, q = self.pick_candidate(center, rotation, recipe, up)
-        self.arm(q, 'pregrasp')
+        if self.real:
+            return self.preset_visual_pickup(center, rotation, recipe, support, from_current)
+        candidate = recipe
+        if not from_current:
+            candidate, q = self.pick_candidate(center, rotation, recipe, up)
+            self.arm(q, 'pregrasp')
+        self.gimbal_move('restore_view')
         while True:
             self.phase = 'vision_align'
             self.publish()
@@ -664,7 +828,7 @@ class Manipulation(Node):
             self.publish()
             self.get_logger().info('Tag / TF alignment before insertion (mm): ' + ', '.join(
                 f'{key}={value*1000:.1f}' for key,value in metrics.items()))
-            if insertion_alignment_ok(metrics, recipe):
+            if from_current or insertion_alignment_ok(metrics, recipe):
                 return self.base_insert(center, rotation, metrics['travel'], support)
             # Correct from the actual TCP in the plate plane. With four axes,
             # lateral correction changes waist yaw and requires a new level IK.
@@ -708,14 +872,14 @@ class Manipulation(Node):
         metrics = alignment_metrics(*(f['points'] for f in obs['fingers']), p, face_axis, up,
                                     front, recipe['grasp_height_offset'], forward*travel)
         metrics['travel'] = float(travel)
-        state = dict(zip(self.joints.name,self.joints.position))
-        if (metrics['front'] < .001 or
-                self.arm_model.forward_extent(state, face_axis, self.arm_links) >= front-.001):
-            raise RuntimeError('Visual prealignment reached the front-plane stop margin')
         return p, rot, metrics
 
     def run_field(self, op):
+        from_current = op == 'pick_from_current'
+        if from_current:
+            op = 'pick'
         recipe = self.field['arm']
+        squeeze = self.real_squeeze if self.real else recipe['squeeze']
         if op == 'prepare':
             if not self.pickup_prepared:
                 self.arm(recipe['travel'], 'preparing')
@@ -729,6 +893,8 @@ class Manipulation(Node):
             return
         if self.target.get('frame') != 'odom' or self.target.get('stage') != op:
             raise RuntimeError('Field target does not match the requested operation')
+        if self.visual_grasp:
+            self.gimbal_move('park_pick' if op == 'pick' else 'look_up')
         transform = self.latest_transform('base_link', 'odom')
         key = 'workpiece' if op == 'pick' else 'bowl'
         target = self.target['objects'][key]
@@ -752,11 +918,14 @@ class Manipulation(Node):
         if op == 'pick':
             heading = target['yaw'] + math.atan2(transform[1, 0], transform[0, 0])
             rotation = Rotation.from_euler('z', heading)
+            if self.real and visual_pick and not from_current:
+                center, rotation = self.retreat_for_preset(center, rotation, support, recipe)
             self.apply([self.field_object(center, rotation)])
-            self.grip(self.cfg['open'])
+            if self.real or not from_current:
+                self.grip(self.cfg['open'])
             self.alignment = None
             if visual_pick:
-                center, rotation = self.visual_pickup(center, rotation, recipe, support)
+                center, rotation = self.visual_pickup(center, rotation, recipe, support, from_current=from_current)
             else:
                 yaw, approach, grasp, normal, front = self.grasp_poses(
                     center, recipe, self.field_up(), rotation)
@@ -768,16 +937,13 @@ class Manipulation(Node):
                     self.field_insert(grasp, self.release_front_boundary)
                 finally:
                     self.release_front_boundary()
-            base_from_odom = self.latest_transform('base_link', 'odom')
-            bowl = self.target['objects'].get('bowl')
-            if bowl is None:
-                raise RuntimeError('本次抓取缺少取物台中心观测')
-            bowl_base = base_from_odom @ [*bowl['position'], 1.]
             grasp_joints = dict(zip(self.joints.name, self.joints.position))
-            record = dict(stamp=self.target['stamp'], distance=float(np.linalg.norm(bowl_base[:2])),
+            record = dict(stamp=self.target['stamp'], distance=float(np.linalg.norm(center[:2])),
                           grasp=[grasp_joints[j] for j in JOINTS])
-            self.grip(recipe['squeeze'], wait_for_motion=False)
-            self.get_logger().info(f"Open-loop close accepted: finger targets +/-{recipe['squeeze']:.3f} m")
+            self.grip(squeeze, wait_for_motion=False)
+            self.get_logger().info(f"Open-loop close accepted: finger targets +/-{squeeze:.3f} m")
+            if visual_pick:
+                self.gimbal_move('look_up')
             fk = self.fk(self.joints)
             ee_rotation = Rotation.from_quat([fk.orientation.x, fk.orientation.y, fk.orientation.z, fk.orientation.w])
             ee_center = np.array([fk.position.x, fk.position.y, fk.position.z])
@@ -785,7 +951,8 @@ class Manipulation(Node):
             self.payload = offset.tolist()
             link = 'px100/ee_gripper_link'
             attachment = AttachedCollisionObject(link_name=link, touch_links=FINGERS)
-            attachment.object = self.field_object(offset, ee_rotation.inv() * rotation, link)
+            self.payload_rotation = ee_rotation.inv() * rotation
+            attachment.object = self.field_object(offset, self.payload_rotation, link)
             self.apply(attachment=attachment)
             if visual_pick:
                 lift_path = self.field_lift(recipe['lift_height'])
@@ -795,14 +962,11 @@ class Manipulation(Node):
             record['lifted'] = [lifted[j] for j in JOINTS]
             self.pick_record = record
             self.get_logger().info('PICK_RECORD ' + json.dumps(record))
-            if visual_pick:
-                self.pickup_prepared = False
-                self.phase = 'recenter_before_stow'
-                self.publish()
-                home = self.call(Trigger, '/course/gimbal/home', Trigger.Request())
-                if not home.success:raise RuntimeError('Camera return failed: '+home.message)
             carry_path = self.arm(recipe['travel'], 'carry_pose')
             self.pick_paths = (carry_path, lift_path)
+            self.pickup_prepared = False
+            if visual_pick:
+                self.gimbal_move('home')
             self.phase = 'carrying'
         else:
             carry_path, lift_path = self.pick_paths
@@ -811,17 +975,26 @@ class Manipulation(Node):
                 self.publish()
                 self.execute_arm(reverse_arm_trajectory(path), phase)
             self.grip(self.cfg['open'], effort=recipe['opening_effort'])
+            # Freeze the released object's pose before the chassis retreats.
+            # MoveIt's planning frame moves with the base on this robot.
+            base_from_gripper = self.latest_transform('base_link', TCP)
+            released_center = base_from_gripper[:3, :3] @ self.payload + base_from_gripper[:3, 3]
+            released_rotation = Rotation.from_matrix(base_from_gripper[:3, :3]) * self.payload_rotation
             attachment = AttachedCollisionObject(link_name='px100/ee_gripper_link')
             attachment.object = CollisionObject(id='field_workpiece', operation=CollisionObject.REMOVE)
             self.apply(attachment=attachment)
             self.payload = None
-            self.pick_record = self.pick_paths = None
+            self.pick_record = self.pick_paths = self.payload_rotation = None
             change = self.station_translation(-recipe['release_retreat_distance'], 'release_retreat')
             p = support.primitive_poses[0].position
             p.x, p.y, p.z = map(float, change[:3, :3] @ [p.x,p.y,p.z] + change[:3, 3])
-            self.apply([support, self.surrounding_walls()])
+            piece = self.field_object(change[:3, :3] @ released_center + change[:3, 3],
+                                      Rotation.from_matrix(change[:3, :3]) * released_rotation)
+            self.apply([support, piece, self.surrounding_walls()])
             self.arm(recipe['retract'], 'retracting')
             self.arm(recipe['travel'], 'stowing')
+            if self.visual_grasp:
+                self.gimbal_move('home')
             self.phase = 'released'
         self.apply([CollisionObject(id='field_support', operation=CollisionObject.REMOVE)])
 

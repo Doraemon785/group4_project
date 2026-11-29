@@ -10,6 +10,8 @@ class TrafficVelocityGate(Node):
     def __init__(self):
         super().__init__('traffic_velocity_gate')
         self.declare_parameter('course_control', False)
+        self.turn_request = (self.create_publisher(String, '/course/native_turn_request', 1)
+                             if self.declare_parameter('native_turn', False).value else None)
         self.course={'mode':'hold'};self.course_time=0.;self.dock=Twist();self.dock_time=0.
         self.declare_parameter('command_timeout', .35)
         self.declare_parameter('state_timeout', .35)
@@ -52,6 +54,9 @@ class TrafficVelocityGate(Node):
             elif mode=='dock':
                 command=self.dock
                 expired=now-self.dock_time>.25 or now-self.state_time>self.get_parameter('state_timeout').value
+        if self.turn_request is not None:
+            turn = self.course.get('native_turn') if self.course.get('mode') == 'dock' and not (self.hold or expired) else None
+            self.turn_request.publish(String(data=json.dumps(turn)))
         self.publisher.publish(Twist() if self.hold or expired else command)
 
 

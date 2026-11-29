@@ -44,8 +44,8 @@ class SimplifiedCollisionTests(unittest.TestCase):
             covered |= np.all(np.abs(source-center) <= half+1e-7, axis=1)
             if box.get('name') == 'upper_support_envelope':
                 front = (center+half)[0]
-                self.assertGreater(front, .016)
-                self.assertLess(front, .017)
+                self.assertAlmostEqual(front, .01955, places=6)
+                self.assertAlmostEqual((center-half)[0], -.11155, places=6)
         self.assertTrue(np.all(covered))
 
     def test_each_original_arm_surface_is_covered_by_its_own_new_link(self):

@@ -15,7 +15,7 @@ void require(bool ok, const char * message)
   if (!ok) {throw std::runtime_error(message);}
 }
 
-void check()
+void check(bool allow_unknown)
 {
   using namespace nav2_costmap_2d;
   auto cm = std::make_shared<Costmap2DROS>("center_grid_test");
@@ -27,13 +27,14 @@ void check()
   auto map = layered->getCostmap();
   pluginlib::ClassLoader<Layer> layers("nav2_costmap_2d", "nav2_costmap_2d::Layer");
   auto filter = layers.createSharedInstance("tony_slam::EnvelopeClearanceLayer");
+  cm->declare_parameter("clearance.expand_into_unknown", allow_unknown);
   filter->initialize(layered, "clearance", cm->getTfBuffer().get(), cm,
       cm->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive));
   auto node = std::make_shared<nav2_util::LifecycleNode>("center_planner_test");
   pluginlib::ClassLoader<nav2_core::GlobalPlanner> planners("nav2_core", "nav2_core::GlobalPlanner");
   auto planner = planners.createSharedInstance("tony_slam/StrictSmac2D");
   node->declare_parameter("GridBased.tolerance", 0.);
-  node->declare_parameter("GridBased.allow_unknown", false);
+  node->declare_parameter("GridBased.allow_unknown", allow_unknown);
   planner->configure(node, "GridBased", cm->getTfBuffer(), cm);
   planner->activate();
 
@@ -50,6 +51,7 @@ void check()
   }
   upstream[3 * width + 5] = 35;  // Edge of native inflation, away from the wall.
   upstream[5 * width + 20] = NO_INFORMATION;
+  upstream[20 * width + 20] = NO_INFORMATION;
   upstream[21 * width + 20] = LETHAL_OBSTACLE;  // Isolated upstream obstacle.
   auto rebuild = [&](double radius) {
     std::copy(upstream.begin(), upstream.end(), map->getCharMap());
@@ -64,6 +66,8 @@ void check()
   require(map->getCost(7, 3) == 254 && map->getCost(8, 3) == 0, "inflation edge radius");
   require(map->getCost(7, 4) == 0, "clearance must be Euclidean");
   require(map->getCost(20, 5) == 255 && map->getCost(19, 5) == 0, "unknown handling");
+  require(map->getCost(20, 20) == (allow_unknown ? 254 : 255), "unknown inside obstacle envelope");
+  require(!path(18, 5, 20, 5).empty() == allow_unknown, "unexpected unknown endpoint policy");
   require(map->getCost(20, 19) == 254, "isolated obstacle not expanded");
   require(path(4, 12, 18, 12).empty(), "crossed a sealed passage");
   require(path(4, 12, 12, 12).empty(), "substituted a blocked goal");
@@ -89,7 +93,8 @@ void check()
         for (auto blocked : {LETHAL_OBSTACLE, INSCRIBED_INFLATED_OBSTACLE, NO_INFORMATION}) {
           map->setCost(side_x, side_y, blocked);
           auto detour = path(10, 10, 10 + dx, 10 + dy);
-          require(detour.size() == 3, "must use the two cardinal steps around a blocked side");
+          const bool valid_side = allow_unknown && blocked == NO_INFORMATION;
+          require(detour.size() == (valid_side ? 2u : 3u), "diagonal violated side cell policy");
         }
         map->setCost(side_x, side_y, FREE_SPACE);
         require(path(10, 10, 10 + dx, 10 + dy).size() == 2, "lost a legal diagonal");
@@ -146,7 +151,8 @@ int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
   try {
-    check();
+    check(false);
+    check(true);
   } catch (const std::exception & e) {
     std::cerr << e.what() << std::endl;
     rclcpp::shutdown();

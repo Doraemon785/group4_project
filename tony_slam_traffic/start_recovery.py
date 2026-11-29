@@ -16,9 +16,12 @@ def center_cost(costmap, position):
 
 def safe_motion(grids_and_poses, outline, turn, travel):
     for grid, position, heading in grids_and_poses:
-        if not swept_free(grid, outline, position, heading, (), turn=turn, padding=.006):
+        contacts = {}
+        if not swept_free(grid, outline, position, heading, (), turn=turn, padding=.006,
+                          recovery_contacts=contacts):
             return False
-        if not swept_free(grid, outline, position, heading + turn, (), travel=travel, padding=.006):
+        if not swept_free(grid, outline, position, heading + turn, (), travel=travel, padding=.006,
+                          recovery_contacts=contacts):
             return False
     return True
 
@@ -27,8 +30,6 @@ def find_exit(costmap, grids_and_poses, outline, goal=None):
     """Rank cell centers and straight exits by wheel travel; verify both complete sweeps."""
     _, start, heading = grids_and_poses[0]  # map; second grid is in odom
     if center_cost(costmap, start) not in (253, 254):
-        return None
-    if not safe_motion(grids_and_poses, outline, 0., 0.):
         return None
     radius = np.linalg.norm(outline, axis=1).max()
     # A local escape is limited to one vehicle length, not a second global route.

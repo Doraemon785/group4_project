@@ -4,6 +4,7 @@ import json,time
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import Polygon,PolygonStamped,Point32
 from sensor_msgs.msg import JointState
+from nav_msgs.msg import Odometry
 from std_msgs.msg import String
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
@@ -24,6 +25,7 @@ class RobotState(Node):
         self.payload_half_size = self.declare_parameter('payload_half_size', .017).value
         self.arm_joints = ARM | ({'pan_tilt_yaw_joint', 'pan_tilt_pitch_joint'}
                                  if gimbal else set())
+        self.real = self.declare_parameter('real', False).value
         self.values={};self.payload=None;self.samples={};self.last_publish=None
         self.pub=self.create_publisher(JointState,'/robot_joint_states',1)
         self.local_outline = self.create_publisher(Polygon,'/local_costmap/footprint',10)
@@ -35,16 +37,26 @@ class RobotState(Node):
         self.create_subscription(String,'/course/control',self.control,1)
         self.stamped=self.create_publisher(PolygonStamped,'/course/footprint_stamped',10)
         latest = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
-        self.create_subscription(JointState,'/joint_states',lambda m:self.update(m,False),latest)
-        self.create_subscription(JointState,'/px100/joint_states',lambda m:self.update(m,True),latest)
+        if self.real:
+            gimbal_joints = self.arm_joints - ARM
+            self.create_subscription(JointState, '/camera_debug/gimbal_joint_states',
+                                     lambda m: self.update(m, 'gimbal', gimbal_joints), latest)
+            self.create_subscription(JointState, '/px100/joint_states',
+                                     lambda m: self.update(m, True, ARM), latest)
+            self.odom_pub = self.create_publisher(Odometry, '/odometry/filtered', 10)
+            self.create_subscription(Odometry, '/course/hardware/odom', self.odom_pub.publish, latest)
+        else:
+            self.create_subscription(JointState,'/joint_states',lambda m:self.update(m,False),latest)
+            self.create_subscription(JointState,'/px100/joint_states',lambda m:self.update(m,True),latest)
         self.create_subscription(String,'/course/arm_state',self.state,latched())
         self.create_timer(.1,self.tick)
     def state(self,m):self.payload=json.loads(m.data).get('payload_offset')
     def control(self, msg):
         state = json.loads(msg.data)
         self.chassis_only = state.get('chassis_only', state.get('pick_outline', False))
-    def update(self,m,arm):
-        expected = self.arm_joints if arm else WHEELS
+    def update(self,m,arm,expected=None):
+        if expected is None:
+            expected = self.arm_joints if arm else WHEELS
         values = {}
         for i,name in enumerate(m.name):
             if name in expected and i < len(m.position):

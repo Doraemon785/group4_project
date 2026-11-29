@@ -29,10 +29,10 @@ TRAFFIC_LABELS = {
 }
 
 
-def annotate(bgr, marker_id, parameters, traffic):
+def annotate(bgr, parameters, traffic):
     _, markers = detect_markers(bgr, **traffic)
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    quads, ids, _ = detect_pickup_tag(gray, marker_id, parameters, bgr=bgr)
+    quads, ids, _ = detect_pickup_tag(gray, parameters, bgr=bgr, white_plate=True)
     view = bgr.copy()
     for marker in markers:
         label = TRAFFIC_LABELS.get(marker['kind'])
@@ -68,7 +68,6 @@ class CameraDebug(Node):
         self.real = self.declare_parameter('real', False).value
         share = Path(get_package_share_directory('tony_slam'))
         task = yaml.safe_load((share / 'config/field_task.yaml').read_text())
-        self.marker_id = task['marker']['id']
         self.gimbal = task['gimbal']
         self.traffic = yaml.safe_load((share / 'config/traffic.yaml').read_text())[
             'front_marker_detector']['ros__parameters']
@@ -120,7 +119,7 @@ class CameraDebug(Node):
         try:
             bgr = (self.bridge.compressed_imgmsg_to_cv2(message, 'bgr8') if self.real
                    else self.bridge.imgmsg_to_cv2(message, 'bgr8'))
-            view = annotate(bgr, self.marker_id, self.params, self.traffic)
+            view = annotate(bgr, self.params, self.traffic)
             self.overlay.publish(self.bridge.cv2_to_imgmsg(view, 'bgr8', header=message.header))
             return cv2.cvtColor(view, cv2.COLOR_BGR2RGB)
         except (CvBridgeError, cv2.error) as exc:

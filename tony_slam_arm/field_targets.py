@@ -14,7 +14,9 @@ _FACE = np.float32([[16, 16], [96, 16], [96, 96], [16, 96]])
 _PATCH_MASK = np.zeros((_PATCH_SIZE, _PATCH_SIZE), np.uint8)
 _PATCH_MASK[18:94, 18:94] = 255
 _PATCH_FAMILY = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
-_PATCH_FAMILY.maxCorrectionBits = 1
+# 36h11 has minimum code distance 11. Allow three bit errors on the
+# rectified patch, and require the dictionary to confirm the fitted template.
+_PATCH_FAMILY.maxCorrectionBits = 3
 _PATCH_PARAMS = cv2.aruco.DetectorParameters_create()
 _PATCH_PARAMS.errorCorrectionRate = 1.
 
@@ -24,6 +26,19 @@ def _tag_rotations(marker_id):
     patch = np.full((_PATCH_SIZE, _PATCH_SIZE), 255, np.uint8)
     patch[16:96, 16:96] = cv2.aruco.drawMarker(TAG_FAMILY, marker_id, 80)
     return [np.ascontiguousarray(np.rot90(patch, k)) for k in range(4)]
+
+
+@lru_cache(maxsize=1)
+def _family_patterns():
+    # Compare all canonical data-cell patterns at cell resolution. Only the
+    # best hypotheses need the expensive full-resolution ECC refinement.
+    patterns = []
+    for tag_id in range(len(TAG_FAMILY.bytesList)):
+        bits = cv2.aruco.drawMarker(TAG_FAMILY, tag_id, 8)[1:-1, 1:-1]
+        patterns.extend(np.rot90(bits, k).flatten() for k in range(4))
+    patterns = np.asarray(patterns, dtype=np.float32)
+    patterns -= patterns.mean(axis=1, keepdims=True)
+    return patterns / np.linalg.norm(patterns, axis=1, keepdims=True)
 
 
 def _face_warps(bgr, gray):
@@ -58,18 +73,42 @@ def _face_warps(bgr, gray):
             yield warp, cv2.warpPerspective(gray, warp, (_PATCH_SIZE, _PATCH_SIZE))
 
 
-def _decode_oblique_face(bgr, gray, marker_id):
-    refs = _tag_rotations(marker_id)
+def _white_face_warps(gray):
+    # Dark ink on the light physical top plate, including under uneven lighting.
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))
+    contrast = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel)
+    for threshold in (12, 22, 32, 42):
+        mask = np.uint8(contrast > threshold) * 255
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for contour in contours:
+            _, _, width, height = cv2.boundingRect(contour)
+            if not (9 <= width <= 120 and height >= 4 and 1.3 <= width / height <= 8):
+                continue
+            hull = cv2.convexHull(contour)
+            quad = cv2.approxPolyDP(hull, .03 * cv2.arcLength(hull, True), True)
+            if len(quad) != 4 or cv2.contourArea(quad) < 22:
+                continue
+            quad = quad.reshape(4, 2).astype(np.float32)
+            for scale in (1., 1.10):
+                corners = quad.mean(axis=0) + scale * (quad - quad.mean(axis=0))
+                warp = cv2.getPerspectiveTransform(corners, _FACE)
+                yield warp, cv2.warpPerspective(gray, warp, (_PATCH_SIZE, _PATCH_SIZE))
+
+
+def _decode_oblique_face(bgr, gray, white_plate=False):
     hypotheses = []
-    for warp, patch in _face_warps(bgr, gray):
-        ink = patch[20:92, 20:92].astype(np.float32)
-        ink -= ink.mean()
-        ink /= max(1., ink.std())
-        score, rotation = max((np.mean(ink*(ref[20:92, 20:92]/127.5 - 1)), k)
-                              for k, ref in enumerate(refs))
-        hypotheses.append((score, rotation, warp, patch))
-    # Bound the expensive subpixel alignment to the two best image matches.
-    for _, rotation, warp, patch in sorted(hypotheses, key=lambda item: -item[0])[:2]:
+    warps = _white_face_warps(gray) if white_plate else _face_warps(bgr, gray)
+    for warp, patch in warps:
+        cells = cv2.resize(patch[26:86, 26:86], (6, 6), interpolation=cv2.INTER_AREA)
+        values = cells.astype(np.float32).ravel()
+        values -= values.mean()
+        values /= max(1., np.linalg.norm(values))
+        scores = np.einsum('ij,j->i', _family_patterns(), values)
+        index = int(np.argmax(scores))
+        tag_id, rotation = divmod(index, 4)
+        hypotheses.append((scores[index], tag_id, rotation, warp, patch))
+    for _, marker_id, rotation, warp, patch in sorted(hypotheses, key=lambda item: -item[0])[:2]:
+        refs = _tag_rotations(marker_id)
         try:
             score, affine = cv2.findTransformECC(
                 refs[rotation], patch, np.eye(2, 3, dtype=np.float32), cv2.MOTION_AFFINE,
@@ -92,38 +131,76 @@ def _decode_oblique_face(bgr, gray, marker_id):
     return None
 
 
-def detect_pickup_tag(gray, marker_id, parameters, *, bgr=None):
+def detect_pickup_tag(gray, parameters, *, bgr=None, white_plate=False):
     detection = cv2.aruco.detectMarkers(gray, TAG_FAMILY, parameters=parameters)
-    if detection[1] is not None and marker_id in detection[1]:
+    if detection[1] is not None:
         return detection
     # Near-horizontal views compress the top of the tag to a few pixel rows.
     # A second decode at twice the raster size recovers some of these candidates.
     for interpolation in (cv2.INTER_LINEAR, cv2.INTER_NEAREST):
         enlarged = cv2.resize(gray, None, fx=2, fy=2, interpolation=interpolation)
         corners, ids, _ = cv2.aruco.detectMarkers(enlarged, TAG_FAMILY, parameters=parameters)
-        if ids is not None and marker_id in ids:
+        if ids is not None:
             return [(quad + .5) / 2 - .5 for quad in corners], ids, []
     if bgr is not None:
-        recovered = _decode_oblique_face(bgr, gray, marker_id)
+        recovered = _decode_oblique_face(bgr, gray, white_plate)
         if recovered is not None:
             return recovered
     return detection
 
 
-def marker_pose(gray, intrinsics, distortion, side, optical_to_base, marker_id=2, *,
+def depth_tag_pose(quad, depth, intrinsics, distortion, optical_to_base):
+    """Back-project the diagonal intersection using aligned optical-axis depth."""
+    xy = cv2.undistortPoints(quad, intrinsics, distortion).reshape(4, 2)
+    rays = np.column_stack((xy, np.ones(4)))
+    center = np.cross(np.cross(rays[0], rays[2]), np.cross(rays[1], rays[3]))
+    if abs(center[2]) < 1e-12:
+        return None
+    center /= center[2]
+    pixel, _ = cv2.projectPoints(center, np.zeros(3), np.zeros(3), intrinsics, distortion)
+    u, v = np.rint(pixel.ravel()).astype(int)
+    if not (0 <= u < depth.shape[1] and 0 <= v < depth.shape[0]):
+        return None
+    roi = depth[max(0, v-1):v+2, max(0, u-1):u+2]
+    valid = roi[np.isfinite(roi) & (roi > 0)]
+    if not len(valid):
+        return None
+    origin = optical_to_base[:3, 3]
+    rotation = optical_to_base[:3, :3]
+    position = origin + rotation @ (center * np.median(valid))
+    # Recover yaw on the horizontal tag plane through the measured center.
+    rays = rays @ rotation.T
+    if np.any(abs(rays[:, 2]) < 1e-9):
+        return None
+    scales = (position[2] - origin[2]) / rays[:, 2]
+    if np.any(scales <= 0):
+        return None
+    points = origin + rays * scales[:, None]
+    dx = points[1] + points[2] - points[0] - points[3]
+    dy = points[0] + points[1] - points[2] - points[3]
+    yaw = math.atan2(dx[1] - dy[0], dx[0] + dy[1])
+    c, s = math.cos(yaw), math.sin(yaw)
+    return position, np.array([[c, -s, 0.], [s, c, 0.], [0., 0., 1.]])
+
+
+def marker_pose(gray, intrinsics, distortion, side, optical_to_base, *,
                 detections=None, depth=None):
     """Detect the AprilTag and return its center and +X axis in base_link."""
     quads, ids, _ = (cv2.aruco.detectMarkers(gray, TAG_FAMILY)
                     if detections is None else detections)
     if ids is None:
         return None
+    if depth is not None:
+        for quad in quads:
+            measured = depth_tag_pose(quad, depth, intrinsics, distortion, optical_to_base)
+            if measured is not None:
+                return None, *measured
+        return None
     half = side / 2
     corners = np.array([[-half, half, 0], [half, half, 0],
                         [half, -half, 0], [-half, -half, 0]], dtype=float)
     best = None
-    for quad, tag_id in zip(quads, ids.ravel()):
-        if tag_id != marker_id:
-            continue
+    for quad in quads:
         # The decoder orders pixel corners by the marker's orientation.
         method = cv2.SOLVEPNP_ITERATIVE if detections is None else cv2.SOLVEPNP_IPPE_SQUARE
         count, vectors, translations, errors = cv2.solvePnPGeneric(
@@ -132,65 +209,110 @@ def marker_pose(gray, intrinsics, distortion, side, optical_to_base, marker_id=2
             score = float(error.item())
             if not count or not np.isfinite(score) or translation[2, 0] <= 0:
                 continue
-            if depth is not None:
-                pixel, _ = cv2.projectPoints(np.zeros((1, 3)), vector, translation, intrinsics, distortion)
-                u, v = np.rint(pixel.reshape(2)).astype(int)
-                roi = depth[max(0, v-1):max(0, v+2), max(0, u-1):max(0, u+2)]
-                depths = roi[np.isfinite(roi) & (roi > 0.)]
-                if len(depths) < 5:
-                    continue
-                measured = float(np.median(depths))
-                if abs(measured - translation[2, 0]) > .06:
-                    continue
-                translation = translation * (measured / translation[2, 0])
             orientation = optical_to_base[:3, :3] @ cv2.Rodrigues(vector)[0]
             position = optical_to_base[:3, :3] @ translation.ravel() + optical_to_base[:3, 3]
             if orientation[2, 2] < .85 or not .075 < position[2] < .145:
                 continue
-            if depth is not None:
-                # The tag lies flat on its pedestal. Intersect the four corner rays
-                # with the measured top plane and fit both tag axes to one planar yaw.
-                xy = cv2.undistortPoints(quad, intrinsics, distortion).reshape(4, 2)
-                rays = np.column_stack((xy, np.ones(4))) @ optical_to_base[:3, :3].T
-                if np.any(rays[:, 2] >= -1e-4):
-                    continue
-                origin = optical_to_base[:3, 3]
-                points = origin + rays * ((position[2] - origin[2]) / rays[:, 2])[:, None]
-                dx = points[1] + points[2] - points[0] - points[3]
-                dy = points[0] + points[1] - points[2] - points[3]
-                yaw = math.atan2(dx[1] - dy[0], dx[0] + dy[1])
-                c, s = math.cos(yaw), math.sin(yaw)
-                orientation = np.array([[c, -s, 0.], [s, c, 0.], [0., 0., 1.]])
-                position = points.mean(axis=0)
             if best is None or score < best[0]:
                 best = score, position, orientation
     return best
 
 
-def tape_center(points, gray):
-    """Find a dark rectangular outline in near-floor RGB-D points."""
-    dark = points[(gray < 90) & (points[:, 2] > -.018) & (points[:, 2] < .022) &
-                  (points[:, 0] > .20) & (points[:, 0] < 2.0)]
-    if len(dark) < 12:
+def _floor_square_candidates(gray, intrinsics, distortion, camera, side):
+    """Project complete outlines and reconstruct candidates behind an occluded edge."""
+    dark = cv2.inRange(gray, 0, 90)
+    contours, _ = cv2.findContours(dark, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    origin = camera[:3, 3]
+    for contour in contours:
+        if cv2.contourArea(contour) < 20:
+            continue
+        hull = cv2.convexHull(contour)
+        uv = cv2.approxPolyDP(hull, .025 * cv2.arcLength(hull, True), True)
+        if len(uv) < 3:
+            continue
+        rays = cv2.undistortPoints(uv.astype(float), intrinsics, distortion).reshape(-1, 2)
+        directions = np.c_[rays, np.ones(len(uv))] @ camera[:3, :3].T
+        if np.any(directions[:, 2] >= -.01):
+            continue
+        corners = origin - directions * (origin[2] / directions[:, 2:3])
+        if len(corners) == 4:
+            yield corners, 0.
+        for start, end in zip(corners, np.roll(corners, -1, axis=0)):
+            edge = end - start
+            length = np.linalg.norm(edge)
+            if abs(length-side) > .18*side:
+                continue
+            normal = np.array([-edge[1], edge[0], 0.])
+            for offset in (normal, -normal):
+                yield np.array([start, end, end+offset, start+offset]), .04
+
+
+def floor_squares(gray, depth, intrinsics, distortion, camera, side):
+    """Fit outlines in metres. Black tape can have invalid depth, so project its
+    pixels onto the floor and require adjacent measured floor for confirmation.
+    Returns (base centre, image corners) ordered by agreement with nominal size.
+    """
+    candidates = []
+    origin = camera[:3, 3]
+    for corners, penalty in _floor_square_candidates(gray, intrinsics, distortion, camera, side):
+        center = corners.mean(axis=0)
+        if not .15 < center[0] < 2.:
+            continue
+        edges = np.roll(corners, -1, axis=0) - corners
+        lengths = np.linalg.norm(edges, axis=1)
+        if np.any(abs(lengths-side) > .25*side):
+            continue
+        unit = edges / lengths[:, None]
+        if np.max(abs(np.sum(unit * np.roll(unit, 1, axis=0), axis=1))) > .28:
+            continue
+        # Sample both sides of each edge. Either the inner or the outer
+        # boundary of the tape may have supplied the contour.
+        along = corners[:, None, :] + np.linspace(.1, .9, 11)[None, :, None] * edges[:, None, :]
+        scales = np.array([.74, .92, 1., 1.08, 1.23])
+        samples = center + (along[None] - center) * scales[:, None, None, None]
+        optical = (samples.reshape(-1, 3) - origin) @ camera[:3, :3]
+        pixels, _ = cv2.projectPoints(optical, np.zeros(3), np.zeros(3), intrinsics, distortion)
+        u, v = np.rint(pixels.reshape(5, 4, 11, 2)).astype(int).transpose(3, 0, 1, 2)
+        if u.min() < 0 or v.min() < 0 or u.max() >= gray.shape[1] or v.max() >= gray.shape[0]:
+            continue
+        levels = gray[v, u].astype(float)
+        stripe = levels[1:4].min(axis=0)
+        contrast = (levels[-1] - stripe > 20) & (levels[0] - stripe > 15) & (stripe < 90)
+        # Keep interrupted edges around an offset bowl. A solid black patch
+        # or a single tile seam does not have three tape-like sides.
+        if np.count_nonzero(contrast.mean(axis=1) >= .25) < 3 or contrast.mean() < .35:
+            continue
+        measured = depth[v[-1], u[-1]]
+        floor_depth = optical[:, 2].reshape(5, 4, 11)[-1]
+        floor_z = origin[2] * (1. - measured / floor_depth)
+        if np.count_nonzero((measured > 0) & (abs(floor_z) < .025)) < 8:
+            continue
+        score = penalty + abs(lengths-side).mean() / side + .2 * (1.-contrast.mean())
+        vertices = (corners-origin) @ camera[:3, :3]
+        quad, _ = cv2.projectPoints(vertices, np.zeros(3), np.zeros(3), intrinsics, distortion)
+        candidates.append((score, center, np.rint(quad.reshape(4, 2)).astype(np.int32)))
+    result = []
+    for _, center, uv in sorted(candidates, key=lambda item: item[0]):
+        if all(np.linalg.norm(center-other) > side/2 for other, _ in result):
+            result.append((center, uv))
+    return result
+
+
+def place_target_from_square(points, square, diameter, height):
+    """Square centre in odom XY, measured upper bowl surface in odom Z."""
+    xy = np.asarray(square[:2])
+    radius = diameter / 2
+    distance = np.linalg.norm(points[:, :2] - xy, axis=1)
+    z = points[:, 2]
+    floor = z[(distance > 1.3*radius) & (distance < 2*radius) & np.isfinite(z)]
+    if len(floor) < 12:
         return None
-    xy = dark[:, :2].astype(np.float32)
-    # A local candidate is evaluated by rectangle extent, not its proximity to
-    # the bowl's eventual center.
-    best = None
-    for seed in xy[::max(1, len(xy)//18)]:
-        ids = np.flatnonzero(np.sum((xy - seed)**2, axis=1) < .25**2)
-        if len(ids) < 12:
-            continue
-        center, (w, h), _ = cv2.minAreaRect(xy[ids])
-        if min(w, h) < .12 or max(w, h) > .32:
-            continue
-        area = cv2.contourArea(cv2.convexHull(xy[ids]))
-        if area < .70 * w * h:
-            continue
-        score = abs(w - .22) + abs(h - .22)
-        if best is None or score < best[0]:
-            best = score, np.array([*center, np.median(dark[ids, 2])])
-    return None if best is None else best[1]
+    floor_z = np.median(floor)
+    upper = z[(distance < radius) & (z > floor_z + height*.5) &
+              (z < floor_z + height*1.5)]
+    if len(upper) < 12:
+        return None
+    return [float(xy[0]), float(xy[1]), float(np.percentile(upper, 95))]
 
 
 def bowl_geometry(base_points, diameter, height, tape=None):

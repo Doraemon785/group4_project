@@ -108,6 +108,7 @@ public:
     connect(reset_, &QPushButton::clicked, this, [this]() {
       if (!reset_client_ || !reset_client_->service_is_ready()) {return;}
       resetting_=true;reset_->setEnabled(false);
+      reset_rejected_=false;session_error_->hide();
       status_->setText(QString::fromUtf8("正在复位，两个窗口将重新打开…"));
       QPointer<TrafficTestPanel> self(this);
       reset_client_->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>(),
@@ -119,7 +120,12 @@ public:
           QMetaObject::invokeMethod(self.data(),[self,success,message]() {
             if (!self) {return;}
             self->status_->setText(message);
-            if (!success) {self->resetting_=false;}
+            if (!success) {
+              self->resetting_=false;
+              self->reset_rejected_=true;
+              self->session_error_->setText(message);
+              self->session_error_->show();
+            }
           },Qt::QueuedConnection);
         });
     });
@@ -127,11 +133,13 @@ public:
     connect(timer,&QTimer::timeout,this,[this]() {
       bool ready = !resetting_ && !pending_ && !mission_active_ && stop_client_ && stop_client_->service_is_ready();
       stop_->setEnabled(ready);light_->setEnabled(ready);color_->setEnabled(ready);
-      reset_->setEnabled(!resetting_ && reset_available_ && reset_client_ && reset_client_->service_is_ready());
+      reset_->setEnabled(!resetting_ &&
+                        reset_client_ && reset_client_->service_is_ready());
       bool topology = start_client_ && start_client_->service_is_ready();
       start_->setVisible(topology);cancel_->setVisible(topology);mission_->setVisible(topology);
       scenario_->setVisible(topology);
-      start_->setEnabled(topology && !resetting_ && mission_ready_ && mission_idle_);
+      start_->setEnabled(topology && !resetting_ && (!real_session_ || session_ready_) &&
+                         mission_ready_ && mission_idle_);
       cancel_->setEnabled(topology && mission_active_ && !resetting_);
     });timer->start(200);
   }
@@ -197,8 +205,12 @@ public:
         QMetaObject::invokeMethod(self.data(),[self,data]() {
           if (!self) {return;}
           auto phase=data["phase"].toString();
-          self->reset_available_=phase=="ready" || phase=="error";
-          self->session_error_->setVisible(phase=="error");
+          self->session_ready_=phase=="ready";
+          self->real_session_=data["real"].toBool();
+          if(self->real_session_) {
+            self->reset_->setToolTip(QString::fromUtf8("直接复位当前课程。清除地图、路线、工位和交通记忆，舵机继续持位。"));
+          }
+          self->session_error_->setVisible(phase=="error" || self->reset_rejected_);
           if(phase=="error") {
             self->resetting_=false;
             self->session_error_->setText(data["error"].toString());
@@ -249,7 +261,7 @@ public:
 private:
   void missionRequest(rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr client)
   {
-    if(!client || !client->service_is_ready()) {return;}
+    if(!client || !client->service_is_ready() || resetting_) {return;}
     QPointer<TrafficTestPanel> self(this);
     client->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>(),
       [self](rclcpp::Client<std_srvs::srv::Trigger>::SharedFuture future) {
@@ -280,7 +292,8 @@ private:
     });
   }
   bool pending_{false};
-  bool resetting_{false},reset_available_{false};
+  bool resetting_{false},reset_rejected_{false};
+  bool real_session_{false},session_ready_{false};
   bool mission_active_{false},mission_ready_{false},mission_idle_{true},full_course_{false};
   QPushButton * reset_;
   QPushButton * start_;QPushButton * cancel_;QLabel * mission_;QLabel * scenario_;QLabel * course_;

@@ -78,8 +78,22 @@ add_library(tony_course_progress SHARED src/course_progress_checker.cpp)
 ament_target_dependencies(tony_course_progress nav2_core pluginlib)
 pluginlib_export_plugin_description_file(nav2_core course_nav_plugins.xml)
 install(TARGETS tony_course_progress LIBRARY DESTINATION lib)
+find_package(nav2_regulated_pure_pursuit_controller REQUIRED)
+add_library(tony_course_tracking SHARED src/course_tracking_controller.cpp)
+ament_target_dependencies(tony_course_tracking nav2_regulated_pure_pursuit_controller
+  nav2_core nav2_costmap_2d rclcpp tf2_ros pluginlib std_msgs)
+pluginlib_export_plugin_description_file(nav2_core course_tracking_plugins.xml)
+install(TARGETS tony_course_tracking LIBRARY DESTINATION lib)
 find_package(Qt5 REQUIRED COMPONENTS Widgets)
 find_package(moveit_ros_move_group REQUIRED)
+find_package(moveit_ros_visualization REQUIRED)
+add_library(tony_course_motion_planning SHARED src/course_motion_planning_display.cpp)
+target_compile_features(tony_course_motion_planning PRIVATE cxx_std_17)
+ament_target_dependencies(tony_course_motion_planning rviz_common pluginlib)
+target_link_libraries(tony_course_motion_planning Qt5::Widgets
+  moveit_ros_visualization::moveit_motion_planning_rviz_plugin_core)
+pluginlib_export_plugin_description_file(rviz_common course_motion_planning_plugins.xml)
+install(TARGETS tony_course_motion_planning LIBRARY DESTINATION lib)
 find_package(tf2_eigen REQUIRED)
 add_library(tony_pick_preview SHARED src/pick_path_preview.cpp)
 target_compile_features(tony_pick_preview PRIVATE cxx_std_17)
@@ -197,6 +211,7 @@ install(PROGRAMS
   scripts/course_controller_startup.py
   scripts/course_gimbal.py
   scripts/course_camera_debug.py
+  scripts/course_camera_transport.py
   scripts/course_manipulation.py
   scripts/full_course_mission.py
   scripts/click_to_nav_goal.py
@@ -219,6 +234,9 @@ install(FILES Docs/arm_real/README.md DESTINATION share/${PROJECT_NAME}/Docs/arm
 
 if(BUILD_TESTING)
   enable_testing()
+  add_executable(course_tracking_tf_check tests/course_tracking_tf_check.cpp)
+  ament_target_dependencies(course_tracking_tf_check nav2_core rclcpp tf2_ros geometry_msgs)
+  add_test(NAME course_tracking_tf COMMAND course_tracking_tf_check)
   add_executable(course_center_grid_check tests/course_center_grid_check.cpp)
   ament_target_dependencies(course_center_grid_check nav2_core nav2_costmap_2d pluginlib)
   add_test(NAME course_center_grid COMMAND course_center_grid_check)

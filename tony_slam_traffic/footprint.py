@@ -76,7 +76,8 @@ def padded_radius(vertices, padding):
     return float(np.linalg.norm(padded, axis=1).max())
 
 
-def swept_free(grid, polygon, position, angle, laser_points, turn=0., travel=0., padding=.015):
+def swept_free(grid, polygon, position, angle, laser_points, turn=0., travel=0., padding=.015,
+               recovery_contacts=None):
     """Known-free filled polygon sweep plus current, unfiltered laser obstacles."""
     count = max(2, int(abs(turn)/.035)+1, int(abs(travel)/.02)+1)
     for fraction in np.linspace(0, 1, count):
@@ -90,8 +91,25 @@ def swept_free(grid, polygon, position, angle, laser_points, turn=0., travel=0.,
             return False
         mask = np.zeros((hi[1]-lo[1], hi[0]-lo[0]), np.uint8)
         cv2.fillPoly(mask, [cells-lo], 1)
-        if np.any(grid.clearance[lo[1]:hi[1], lo[0]:hi[0]][mask.astype(bool)] < padding):
-            return False
+        blocked = (grid.clearance[lo[1]:hi[1], lo[0]:hi[0]] < padding) & (mask != 0)
+        if recovery_contacts is None:
+            if blocked.any():
+                return False
+        else:
+            # During escape an existing overlap may shrink. Reject new cells,
+            # re-entry, and motion that pushes the outline deeper into a cell.
+            ys, xs = np.nonzero(blocked)
+            contacts = {}
+            contour = vertices.astype(np.float32)
+            for x, y in zip(xs + lo[0], ys + lo[1]):
+                center = ((np.array([x, y]) + .5) * grid.resolution) @ grid.rotation.T + grid.origin
+                contacts[x, y] = cv2.pointPolygonTest(contour, tuple(center), True)
+            previous = recovery_contacts.get('previous')
+            if previous is not None and any(
+                    cell not in previous or depth > previous[cell] + 1e-6
+                    for cell, depth in contacts.items()):
+                return False
+            recovery_contacts['previous'] = contacts
         if len(laser_points):
             # Convex CCW half-plane test, expanded by padding.
             edge = np.roll(vertices, -1, axis=0)-vertices

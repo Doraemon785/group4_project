@@ -13,6 +13,8 @@ class EnvelopeClearanceLayer : public nav2_costmap_2d::Layer
 public:
   void onInitialize() override
   {
+    declareParameter("expand_into_unknown", rclcpp::ParameterValue(false));
+    node_.lock()->get_parameter(name_ + ".expand_into_unknown", expand_into_unknown_);
     enabled_ = current_ = true;
   }
 
@@ -53,8 +55,12 @@ public:
     cv::dilate(seeds, forbidden, disk, cv::Point(-1, -1), 1, cv::BORDER_CONSTANT, cv::Scalar(0));
     cv::Rect bounds(x0, y0, xn - x0, yn - y0);
     auto region = grid(bounds);
-    region.setTo(LETHAL_OBSTACLE, forbidden(bounds) & (region != NO_INFORMATION));
+    auto mask = forbidden(bounds);
+    if (!expand_into_unknown_) {mask = mask & (region != NO_INFORMATION);}
+    region.setTo(LETHAL_OBSTACLE, mask);
   }
+private:
+  bool expand_into_unknown_{false};
 };
 }  // namespace tony_slam
 

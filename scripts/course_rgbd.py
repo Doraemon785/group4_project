@@ -15,7 +15,7 @@ from rclpy.qos import qos_profile_sensor_data
 from tf2_ros import Buffer,TransformListener,TransformException
 from ament_index_python.packages import get_package_share_directory
 from tony_slam_arm.geometry import CollisionModel
-from tony_slam_arm.field_targets import bowl_geometry, marker_pose, tape_center
+from tony_slam_arm.field_targets import bowl_geometry, marker_pose, floor_squares
 from tony_slam_traffic.common import ros_seconds, matrix,publish_json,latched,spin,stamp_seconds
 
 class RGBD(Node):
@@ -24,6 +24,7 @@ class RGBD(Node):
         self.frozen_arm = self.declare_parameter('frozen_arm', False).value
         share=Path(get_package_share_directory('tony_slam'))
         self.cfg=yaml.safe_load((share/'config/full_course.yaml').read_text())['perception']
+        self.real = self.declare_parameter('real', False).value
         self.field_cfg = (yaml.safe_load((share/'config/field_task.yaml').read_text())
                           if self.declare_parameter('field_task', False).value else None)
         self.tf=Buffer();self.listener=TransformListener(self.tf,self);self.bridge=CvBridge();self.info=None;self.rgb=None;self.joints={};self.joint_time=0.;self.payload=None
@@ -68,7 +69,7 @@ class RGBD(Node):
             # threshold prevents them from marking obstacles.
             self.cloud.publish(create_cloud_xyz32(msg.header,optical[keep].astype(np.float32).tolist()))
             if self.field_cfg:
-                self.field_observations(msg, rgb, d, base[keep], u[keep], v[keep], t, odom)
+                self.field_observations(msg, rgb, d, base[keep], t, odom)
                 return
             yellow=cv2.inRange(hsv,np.array(self.cfg['yellow_hsv_lower']),np.array(self.cfg['yellow_hsv_upper']))
             brown=cv2.inRange(hsv,np.array([6,70,20]),np.array([27,255,210]))
@@ -123,32 +124,32 @@ class RGBD(Node):
         except (TransformException,ValueError,cv2.error) as error:
             self.get_logger().warn('RGB-D frame skipped: '+str(error),throttle_duration_sec=5.)
 
-    def field_observations(self, msg, rgb, depth, points, u, v, optical_to_base, base_to_odom):
+    def field_observations(self, msg, rgb, depth, points, optical_to_base, base_to_odom):
         cfg = self.field_cfg
         gray = cv2.cvtColor(rgb, cv2.COLOR_BGR2GRAY)
         intrinsics = np.asarray(self.info.k).reshape(3, 3)
         distortion = np.asarray(self.info.d)
         marker = marker_pose(gray, intrinsics, distortion, cfg['marker']['black_side'],
-                             optical_to_base, cfg['marker']['id'])
+                             optical_to_base, depth=depth)
         objects = {}
         if marker is not None:
-            error, top, orientation = marker
-            optical = optical_to_base[:3, :3].T @ (top - optical_to_base[:3, 3])
-            uv, _ = cv2.projectPoints(optical, np.zeros(3), np.zeros(3), intrinsics, distortion)
-            x, y = np.rint(uv.ravel()).astype(int)
-            roi = depth[max(0, y-2):y+3, max(0, x-2):x+3]
-            valid = roi[np.isfinite(roi) & (roi > .08)]
-            if len(valid) and abs(np.median(valid) - optical[2]) < .07:
-                optical *= np.median(valid) / optical[2]
-                top = optical_to_base[:3, :3] @ optical + optical_to_base[:3, 3]
-                center = top - orientation[:, 2] * cfg['marker']['workpiece_height'] / 2
-                direction = base_to_odom[:3, :3] @ orientation[:, 0]
-                objects['workpiece'] = {
-                    'position': (base_to_odom[:3, :3] @ center + base_to_odom[:3, 3]).tolist(),
-                    'yaw': float(np.arctan2(direction[1], direction[0])), 'reprojection_error': error}
-        tape = tape_center(points, gray[v, u])
-        if tape is not None:
-            objects['tape'] = {'position': (base_to_odom[:3, :3] @ tape + base_to_odom[:3, 3]).tolist()}
+            _, top, orientation = marker
+            center = top - orientation[:, 2] * cfg['marker']['workpiece_height'] / 2
+            direction = base_to_odom[:3, :3] @ orientation[:, 0]
+            objects['workpiece'] = {
+                'position': (base_to_odom[:3, :3] @ center + base_to_odom[:3, 3]).tolist(),
+                'yaw': float(np.arctan2(direction[1], direction[0]))}
+        side = cfg['tape']['real_side' if self.real else 'sim_side']
+        squares = floor_squares(gray, depth, intrinsics, distortion, optical_to_base, side)
+        tape = squares[0][0] if squares else None
+        if squares:
+            objects['tapes'] = []
+            rgb = rgb.copy()
+            for center, corners in squares:
+                position = base_to_odom[:3, :3] @ center + base_to_odom[:3, 3]
+                objects['tapes'].append({'position': position.tolist()})
+                cv2.polylines(rgb, [corners], True, (0, 220, 0), 2)
+            objects['tape'] = objects['tapes'][0]
         fit = bowl_geometry(points, **cfg['bowl'], tape=tape)
         if fit is not None:
             center, radius = fit

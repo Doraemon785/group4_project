@@ -21,6 +21,7 @@ class TrafficSupervisor(Node):
         for key, value in {'stop_clear_seconds': .5, 'green_confirm_seconds': .3,
                            'vision_timeout': .8, 'scan_timeout': 1.2}.items():
             self.declare_parameter(key, value)
+        self.signals_enabled = self.declare_parameter('signals_enabled', True).value
         self.policy = TrafficPolicy(self.get_parameter('stop_clear_seconds').value,
             self.get_parameter('green_confirm_seconds').value, self.get_parameter('vision_timeout').value)
         self.lock = threading.RLock(); self.owner = None
@@ -53,7 +54,8 @@ class TrafficSupervisor(Node):
         try:
             data = json.loads(message.data)
             with self.lock:
-                self.policy.observe({o['kind'] for o in data['objects']},
+                kinds = {o['kind'] for o in data['objects']} if self.signals_enabled else set()
+                self.policy.observe(kinds,
                     data['stamp'], ros_seconds(self), data['healthy'])
         except (ValueError, KeyError):
             self.get_logger().warn('Invalid marker observation')
@@ -61,6 +63,7 @@ class TrafficSupervisor(Node):
     def state(self):
         with self.lock:
             now=ros_seconds(self);state=self.policy.state(now)
+            state['signals_enabled'] = self.signals_enabled
             state['scan_fault']=now-self.last_scan>self.get_parameter('scan_timeout').value
             return state
 

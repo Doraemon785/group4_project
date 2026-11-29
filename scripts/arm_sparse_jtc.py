@@ -25,6 +25,7 @@ def sparse_goal(request):
 class SparseTrajectoryAdapter(Node):
     def __init__(self):
         super().__init__('arm_sparse_jtc')
+        self.declare_parameter('forward', True)
         group = ReentrantCallbackGroup()
         self.jtc = ActionClient(self, FollowJointTrajectory,
                                 '/px100/arm_controller/follow_joint_trajectory',
@@ -52,6 +53,8 @@ class SparseTrajectoryAdapter(Node):
             if handle.is_cancel_requested:
                 handle.canceled()
                 return FollowJointTrajectory.Result()
+            if not self.get_parameter('forward').value:
+                raise RuntimeError('该真机调试会话仅观察和规划')
             if not self.jtc.server_is_ready():
                 raise RuntimeError('JTC action server unavailable')
             goal = sparse_goal(handle.request)

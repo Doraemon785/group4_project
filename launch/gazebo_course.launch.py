@@ -42,7 +42,7 @@ def _prepare_scene(context):
     # RViz resolves package:// mesh URIs; Gazebo's SDF converter needs real paths.
     if mobile_arm:
         if not dynamic: raise ValueError('mobile_arm requires a dynamic base')
-        from tony_slam_arm.description import ARM_JOINTS
+        from tony_slam_arm.description import ARM_JOINTS, add_field_arm_states, write_arm_view_params
         from tony_slam_arm.gazebo_pick import GIMBAL_JOINTS, pick_descriptions
         config=yaml.safe_load((share/'config/pick_demo.yaml').read_text())
         if field:
@@ -78,6 +78,7 @@ def _prepare_scene(context):
         kinematics = load('kinematics.yaml')
         ompl = load('ompl_planning.yaml')
         planning_description = descriptions['robot_description']
+        limits = load('joint_limits.yaml')
         if field:
             # Self-collision checks use the robot geometry itself. Give MoveIt
             # its own base envelope while Gazebo and TF keep the physical URDF.
@@ -96,6 +97,12 @@ def _prepare_scene(context):
             # The level pregrasp passes close to the chassis and the workpiece.
             ompl['arm']['longest_valid_segment_fraction'] = .001
             ompl['path_tolerance'] = .002
+            semantic = ET.fromstring(descriptions['robot_description_semantic'])
+            add_field_arm_states(semantic, arm)
+            descriptions['robot_description_semantic'] = ET.tostring(semantic, encoding='unicode')
+            write_arm_view_params(LaunchConfiguration('arm_view_params').perform(context),
+                                  planning_description, descriptions['robot_description_semantic'],
+                                  kinematics, limits)
         sparse = arm_execution == 'sparse_jtc'
         controllers = load('sparse_jtc_moveit_controllers.yaml' if sparse else 'moveit_controllers.yaml')
         if sparse:
@@ -111,7 +118,7 @@ def _prepare_scene(context):
                 {'robot_description':ParameterValue(planning_description,value_type=str),
                  'robot_description_semantic':ParameterValue(descriptions['robot_description_semantic'],value_type=str),
                  'robot_description_kinematics':kinematics,
-                 'robot_description_planning':load('joint_limits.yaml'),
+                 'robot_description_planning':limits,
                  'planning_pipelines':['ompl'],'default_planning_pipeline':'ompl',
                  'ompl':ompl, **({'capabilities':'tony_slam/PickPathPreview'} if field else {})},controllers,load('trajectory_execution.yaml'),
                 {'use_sim_time':True,'trajectory_execution.allowed_start_tolerance':0. if field else .03,
@@ -390,6 +397,7 @@ def generate_launch_description():
         DeclareLaunchArgument('dynamic', default_value='false'),
         DeclareLaunchArgument('camera_debug_markers', default_value='false'),
         DeclareLaunchArgument('arm_execution', default_value='direct_jtc'),
+        DeclareLaunchArgument('arm_view_params', default_value=''),
         DeclareLaunchArgument('staged_arm_startup', default_value='false'),
         DeclareLaunchArgument('mobile_arm', default_value='false'),
         DeclareLaunchArgument('traffic_test', default_value='false'),

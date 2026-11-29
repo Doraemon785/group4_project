@@ -13,9 +13,9 @@
       <inertia ixx="0.016155199999999998" ixy="0.0" ixz="0.0" iyy="0.016155199999999998" iyz="0.0" izz="0.03093039999999999" />
     </inertial>
     <collision name="base_envelope">
-      <origin xyz="0 0 0.0532825165825" rpy="0 0 0" />
+      <origin xyz="0 0 0.0482825165825" rpy="0 0 0" />
       <geometry>
-        <cylinder radius="0.16741978" length="0.082835016835" />
+        <cylinder radius="0.16741978" length="0.072835016835" />
       </geometry>
     </collision>
   </link>
@@ -733,9 +733,9 @@
       </geometry>
     </collision>
     <collision name="upper_support_envelope">
-      <origin xyz="-0.0475000003353 0 0.295417736411" rpy="0 0 0" />
+      <origin xyz="-0.0460000003353 0 0.295417736411" rpy="0 0 0" />
       <geometry>
-        <box size="0.128100003883 0.27309597826 0.310835472822" />
+        <box size="0.131100003883 0.27309597826 0.310835472822" />
       </geometry>
     </collision>
     <collision name="upper_roof_lip">

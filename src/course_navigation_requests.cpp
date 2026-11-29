@@ -92,7 +92,11 @@ public:
       rclcpp::QoS(1).transient_local().reliable(),
       [slot = latest_](Grid::ConstSharedPtr msg) {std::atomic_store(slot.get(), msg);}, options);
   }
-  static BT::PortsList providedPorts() {return {BT::InputPort<nav_msgs::msg::Path>("path")};}
+  static BT::PortsList providedPorts()
+  {
+    return {BT::InputPort<nav_msgs::msg::Path>("path"),
+      BT::InputPort<bool>("allow_unknown", false, "Match global planner unknown traversal")};
+  }
 private:
   Status onStart() override {return onRunning();}
   Status onRunning() override
@@ -115,13 +119,15 @@ private:
     };
     auto nearest = std::min_element(path.poses.begin(), path.poses.end(),
       [&](const auto & a, const auto & b) {return distance(a) < distance(b);});
+    const bool allow_unknown = getInput<bool>("allow_unknown").value();
     for (auto it = nearest; it != path.poses.end(); ++it) {
       const auto & p = it->pose.position;
       const double x = (p.x - m.origin.position.x) / m.resolution;
       const double y = (p.y - m.origin.position.y) / m.resolution;
-      if (!(x >= 0 && y >= 0 && x < m.size_x && y < m.size_y) ||
-        grid->data[static_cast<size_t>(y) * m.size_x + static_cast<size_t>(x)] >=
-        nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE) {
+      if (!(x >= 0 && y >= 0 && x < m.size_x && y < m.size_y)) {return Status::FAILURE;}
+      const auto cost = grid->data[static_cast<size_t>(y) * m.size_x + static_cast<size_t>(x)];
+      if (cost >= nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE &&
+        !(allow_unknown && cost == nav2_costmap_2d::NO_INFORMATION)) {
         RCLCPP_INFO(node_->get_logger(), "Remaining center path blocked at (%.3f, %.3f); replanning", p.x, p.y);
         return Status::FAILURE;
       }
@@ -319,14 +325,27 @@ class CourseFollowPath : public CourseAction<nav2_msgs::action::FollowPath>
 public:
   CourseFollowPath(const std::string & name, const Config & config)
   : CourseAction(name, config, "follow_path") {}
-  static BT::PortsList providedPorts() {return nav2_behavior_tree::FollowPathAction::providedPorts();}
+  static BT::PortsList providedPorts()
+  {
+    auto ports = nav2_behavior_tree::FollowPathAction::providedPorts();
+    ports.insert(BT::InputPort<bool>("latest_goal_tf", false, "Compare the endpoint using current TF"));
+    return ports;
+  }
 private:
   bool tracksUpdates() const override {return true;}
   bool readGoal(Goal & goal) override
   {
     getInput("controller_id", goal.controller_id);
     getInput("goal_checker_id", goal.goal_checker_id);
-    return static_cast<bool>(getInput("path", goal.path));
+    if (!getInput("path", goal.path)) {return false;}
+    bool latest_goal_tf = false;
+    getInput("latest_goal_tf", latest_goal_tf);
+    if (latest_goal_tf && !goal.path.poses.empty()) {
+      // Humble's controller copies this stamp into end_pose_, even minutes later.
+      // Zero requests the latest transform, whose age TimeCheckedRPP verifies.
+      goal.path.poses.back().header.stamp = builtin_interfaces::msg::Time{};
+    }
+    return true;
   }
 };
 

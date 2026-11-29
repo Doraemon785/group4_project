@@ -44,6 +44,7 @@
   <depend>libopencv-dev</depend>
   <depend>nav2_core</depend>
   <depend>nav2_smac_planner</depend>
+  <depend>nav2_regulated_pure_pursuit_controller</depend>
   <depend>ompl</depend>
   <build_depend>patch</build_depend>
   <exec_depend>trajectory_msgs</exec_depend>
@@ -66,7 +67,7 @@
   <exec_depend>visualization_msgs</exec_depend>
   <depend>moveit_ros_move_group</depend>
   <depend>tf2_eigen</depend>
-  <exec_depend>moveit_ros_visualization</exec_depend>
+  <depend>moveit_ros_visualization</depend>
   <depend>moveit_servo</depend>
   <depend>controller_manager_msgs</depend>
   <depend>yaml-cpp</depend>

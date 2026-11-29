@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 
 from tony_slam_arm.field_scene import MARKER_BITS
-from tony_slam_arm.field_targets import TAG_FAMILY, bowl_geometry, detect_pickup_tag, docking_pose, marker_pose
+from tony_slam_arm.field_targets import TAG_FAMILY, bowl_geometry, detect_pickup_tag, docking_pose, floor_squares, marker_pose
 
 
 class FieldTargetTests(unittest.TestCase):
@@ -32,13 +32,25 @@ class FieldTargetTests(unittest.TestCase):
                     image[cover] = cv2.warpPerspective(plate, warp, size)[cover]
                     image = cv2.resize(image, (150, 110), interpolation=cv2.INTER_AREA)
                     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-                    quads, ids, _ = detect_pickup_tag(gray, 2, parameters, bgr=image)
-                    if tag != 2:
-                        self.assertTrue(ids is None or 2 not in ids)
-                        continue
-                    self.assertIn(2, ids)
+                    quads, ids, _ = detect_pickup_tag(gray, parameters, bgr=image)
+                    self.assertIsNotNone(ids)
+                    self.assertIn(tag, ids)
                     expected = np.roll(corners, quarter, axis=0) - .5 + .5/scale
-                    np.testing.assert_allclose(quads[list(ids.ravel()).index(2)][0], expected, atol=3.)
+                    np.testing.assert_allclose(quads[list(ids.ravel()).index(tag)][0], expected, atol=3.)
+
+    def test_unrestricted_ids_preserve_canonical_yaw(self):
+        intrinsics = np.array([[520., 0, 250], [0, 520., 200], [0, 0, 1.]])
+        optical_to_base = np.diag([1., -1., -1., 1.])
+        optical_to_base[2, 3] = .50
+        for tag_id in (0, 4, len(TAG_FAMILY.bytesList)-1):
+            bits = cv2.aruco.drawMarker(TAG_FAMILY, tag_id, 64)
+            for quarter in range(4):
+                with self.subTest(tag_id=tag_id, quarter=quarter):
+                    image = np.full((400, 500), 220, dtype=np.uint8)
+                    image[168:232, 218:282] = np.rot90(bits, quarter)
+                    _, _, rotation = marker_pose(image, intrinsics, np.zeros(5), .048, optical_to_base)
+                    angle = quarter * math.pi / 2
+                    np.testing.assert_allclose(rotation[:2, 0], [math.cos(angle), math.sin(angle)], atol=.01)
 
     def test_depth_and_oblique_view_recover_flat_tag_center_and_yaw(self):
         side, yaw = .043, .31
@@ -60,7 +72,9 @@ class FieldTargetTests(unittest.TestCase):
         _, point, rotation = marker_pose(*args, detections=detections, depth=depth)
         np.testing.assert_allclose(point, center, atol=1e-5)
         np.testing.assert_allclose(rotation, axes, atol=1e-5)
-        self.assertIsNone(marker_pose(*args, detections=detections, depth=depth + .15))
+        _, shifted, _ = marker_pose(*args, detections=detections, depth=depth + .15)
+        self.assertAlmostEqual(((shifted - point) @ camera[:3, :3])[2], .15)
+        self.assertIsNone(marker_pose(*args, detections=detections, depth=depth * 0))
 
     def test_marker_keeps_its_orientation_through_four_rotations(self):
         image = np.full((400, 500), 220, dtype=np.uint8)
@@ -77,6 +91,46 @@ class FieldTargetTests(unittest.TestCase):
             np.testing.assert_allclose(orientation[:2, 0],
                                        [math.cos(quarter * math.pi / 2), math.sin(quarter * math.pi / 2)],
                                        atol=.01)
+
+    def test_floor_square_from_oblique_view_without_depth_on_black_tape(self):
+        k = np.array([[420., 0., 320.], [0., 420., 240.], [0., 0., 1.]])
+        a = .52
+        camera = np.eye(4)
+        camera[:3,:3] = [[0., -math.sin(a), math.cos(a)], [-1., 0., 0.],
+                          [0., -math.cos(a), -math.sin(a)]]
+        camera[2,3] = .40
+        v, u = np.indices((480, 640))
+        rays = np.stack(((u-320.)/420., (v-240.)/420., np.ones_like(u)), axis=-1) @ camera[:3,:3].T
+        depth = -.40 / np.minimum(rays[:,:,2], -.001)
+        xyz = rays * depth[:,:,None] + camera[:3,3]
+        for side, distance, angle in ((.15, .66, .24), (.15, 1.10, -.33), (.222, .85, .27)):
+            xy = xyz[:,:,:2]-[distance, .03]
+            radius = np.max(abs(xy @ [[math.cos(angle), -math.sin(angle)],
+                                      [math.sin(angle), math.cos(angle)]]), axis=2)
+            tape = (radius < side/2) & (radius > side/2-.009)
+            image = np.where(tape, 28, 170).astype(np.uint8)
+            black_invalid = np.where(tape, 0., depth)
+            squares = floor_squares(image, black_invalid, k, None, camera, side)
+            self.assertEqual(len(squares), 1)
+            np.testing.assert_allclose(squares[0][0], [distance,.03,0.], atol=.009)
+            # Project the top and side of a low offset bowl. It can cover the
+            # far line and the centre of the frame in the RGB image.
+            bowl_image = image.copy()
+            bowl_depth = black_invalid.copy()
+            for z in np.linspace(.0, .056, 25):
+                dz = (z-.40)/np.minimum(rays[:,:,2], -.001)
+                bx = dz*rays[:,:,0]-distance-.012
+                by = dz*rays[:,:,1]-.03
+                visible = bx*bx+by*by < .0775**2
+                bowl_image[visible] = 118
+                bowl_depth[visible] = dz[visible]
+            with self.subTest(side=side, distance=distance):
+                partial = floor_squares(bowl_image, bowl_depth, k, None, camera, side)
+                self.assertTrue(partial)
+                np.testing.assert_allclose(partial[0][0], [distance,.03,0.], atol=.018)
+            solid = np.where(radius < side/2, 28, 170).astype(np.uint8)
+            self.assertFalse(floor_squares(solid, depth, k, None, camera, side))
+            self.assertFalse(floor_squares(image, depth*.70, k, None, camera, side))
 
     def test_bowl_center_is_not_tape_center(self):
         x, y = np.meshgrid(np.linspace(-.078, .078, 35), np.linspace(-.078, .078, 35))

@@ -11,7 +11,7 @@
         </Fallback>
       </RateController>
       <RecoveryNode number_of_retries="1" name="TrackGlobalPath">
-        <CourseFollowPath path="{path}" controller_id="FollowPath"/>
+        <CourseFollowPath path="{path}" controller_id="FollowPath" goal_checker_id="general_goal_checker"/>
         <Sequence name="RecoverTracking">
           <CourseClearLocal service_name="local_costmap/clear_entirely_local_costmap"/>
           <CourseComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>

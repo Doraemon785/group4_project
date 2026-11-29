@@ -1,74 +1,111 @@
 #!/usr/bin/env python3
 """Extend the observed outer-lap mission with sensor-driven stations and a bay detour."""
-import json,math,time
+import json,math,time,uuid
 from pathlib import Path
 import numpy as np,yaml
 from scipy.spatial import cKDTree
 from visualization_msgs.msg import Marker, MarkerArray
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import Twist,Polygon,PolygonStamped
+from rclpy.qos import qos_profile_sensor_data
 from nav_msgs.msg import Odometry,OccupancyGrid
+from sensor_msgs.msg import PointCloud2
+from sensor_msgs_py.point_cloud2 import read_points_numpy
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from nav2_msgs.action import BackUp, DriveOnHeading, NavigateToPose, Spin
+from nav2_msgs.srv import ClearEntireCostmap
+from rcl_interfaces.msg import Log
 from rclpy.action import ActionClient
 from tony_slam_traffic.start_recovery import RecoveryAction, center_cost, find_exit, safe_motion
 from rclpy.time import Time
 from tf2_ros import TransformException
 from tony_slam_traffic.common import ros_seconds, matrix,latched,publish_json,spin
 from tony_slam_traffic.topological_mission import TopologicalMission
-from tony_slam_traffic.topology_geometry import angle_difference,ObservedGrid,yaw
+from tony_slam_traffic.topology_geometry import angle_difference,ObservedGrid,yaw,MIN_SEMANTIC_DISTANCE
 from tony_slam_arm.geometry import chassis_footprint
 from tony_slam_traffic.footprint import padded_radius, swept_free
 from tony_slam_arm.field_keepout import FieldKeepout
 from tony_slam_arm.parking import observed_bay
-from tony_slam_arm.field_targets import docking_pose
+from tony_slam_arm.field_targets import docking_pose, place_target_from_square
 from tony_slam_arm.finger_vision import finger_surfaces
+
+
+def straight_pick_fits(dx, dy, heading, distance, side_room):
+    # At the stem plane a straight drive gains another range*tan(yaw) of
+    # lateral error. Reserve clearance for both offset and heading.
+    reach = distance + dx
+    return (reach > 0 and math.cos(heading) > 0 and
+            abs(dy) + reach * abs(math.tan(heading)) <= side_room)
+
+
+class YawPID:
+    def __init__(self, gains):
+        self.kp, self.ki, self.kd = gains
+        self.reset()
+
+    def reset(self):
+        self.previous_time = None
+        self.integral = 0.
+
+    def command(self, error, rate, now, limit):
+        dt = 0. if self.previous_time is None else max(0., now - self.previous_time)
+        self.previous_time = now
+        proposed = self.integral + error * dt
+        pd = self.kp * error - self.kd * rate
+        requested = pd + self.ki * proposed
+        if abs(requested) <= limit or requested * error < 0:
+            self.integral = proposed
+        return float(np.clip(pd + self.ki * self.integral, -limit, limit))
+
 
 class CourseMission(TopologicalMission):
     def __init__(self):
         super().__init__()
-        share=Path(get_package_share_directory('tony_slam'));self.cfg=yaml.safe_load((share/'config/full_course.yaml').read_text())['mission']
+        share = Path(get_package_share_directory('tony_slam'))
+        course_config = yaml.safe_load((share/'config/full_course.yaml').read_text())
+        self.cfg = course_config['mission']
+        self.real = self.declare_parameter('real', False).value
+        self.motion = self.declare_parameter('enable_motion', True).value
         self.field = self.route.get('mission') == 'three_obstacle_field'
         self.travel_clearance = None
         self.chassis_clearance = padded_radius(chassis_footprint(), self.footprint_padding)
+        field_config = yaml.safe_load((share/'config/field_task.yaml').read_text())
+        self.docking = field_config['docking']
+        self.yaw_pid = YawPID(self.docking['center_pid'])
+        self.measured_yaw_rate = 0.
         if self.field:
-            field_config = yaml.safe_load((share/'config/field_task.yaml').read_text())
-            self.docking = field_config['docking']
-            opening = yaml.safe_load((share/'config/full_course.yaml').read_text())['manipulation']['open']
+            self.get_logger().info(f"Pickup docking: lookahead={self.docking['pick_lookahead']} m, "
+                                   f"control period={self.docking['pick_control_period']} s")
+            opening = course_config['manipulation']['open']
             left, right = finger_surfaces(share)
-            # Inner faces of the open jaws minus the 10 mm CAD stem and clearance.
             self.pick_side_room = (opening + min(left[:, 1].min(), -right[:, 1].max())
                                    - .005 - field_config['arm']['alignment_clearance'])
-            self.recovery = None
+            self.bowl_dimensions = field_config['bowl']
+            self.create_subscription(PointCloud2, '/course/depth/obstacles', self.place_surface, qos_profile_sensor_data)
+            self.square_side = field_config['tape']['real_side' if self.real else 'sim_side']
             self.escape_clients = {action: ActionClient(self, action, name) for action, name in
                                    [(Spin, '/spin'), (BackUp, '/backup'), (DriveOnHeading, '/drive_on_heading')]}
+            self.clear_global = self.create_client(
+                ClearEntireCostmap, '/global_costmap/clear_entirely_global_costmap')
+            self.create_subscription(Log, '/rosout', self.planner_log, 100)
             self.keepout = FieldKeepout(self, field_config)
-            self.field_targets = {}
-            self.bowl_stamp = -1.
-            self.field_normal = None
-            self.field_realign = False
-            self.field_inspection = None
-            self.inspect_here = False
-            self.align_point = None
-            self.tag_stamp = None
-            self.pick_lookahead_odom = None
             self.gimbal_state = {}
             self.gimbal_time = 0.
-            self.pick_redocked = False
             self.insert_done = self.create_publisher(String, '/course/base_insert_done', 5)
-            self.finished_insert = None
             self.field_marks = self.create_publisher(MarkerArray, '/course/field_targets', latched())
             self.create_subscription(String, '/course/tag_observation', self.tag_observed, 5)
             self.create_subscription(String, '/course/gimbal_state', self.gimbal_updated, latched())
-        self.course_stage='outer';self.completed=[];self.observation=None;self.obs_time=0.;self.arm_state={};self.arm_time=0.
-        self.station=None;self.operation=None;self.stage_time=0.;self.arm_future=None;self.speed=99.;self.odom_time=0.
-        self.mode='hold';self.dock_command=Twist();self.direct_handle=None;self.direct_future=None;self.direct_result=None
-        self.pending_direct_goal = None
-        self.direct_target = self.direct_nominal = None
-        self.canceling_direct_goal = False
-        self.bay=None;self.reverse_origin=None;self.local_grid=None;self.dock_samples=0;self.run_started=None
-        self.local_pose_stamp=None;self.local_pose_received=0.
+        self.observation = None
+        self.obs_time = 0.
+        self.arm_state = {}
+        self.arm_time = 0.
+        self.speed = 99.
+        self.odom_time = 0.
+        self.local_grid = None
+        self.local_pose_stamp = None
+        self.local_pose_received = 0.
+        self.clear_workstations()
         self.control=self.create_publisher(String,'/course/control',10);self.course_state=self.create_publisher(String,'/course/state',latched())
         self.target_pub=self.create_publisher(String,'/course/target',latched());self.dock_pub=self.create_publisher(Twist,'/course/dock_cmd_vel',10)
         self.arm_clients={op:self.create_client(Trigger,'/course/arm/'+op) for op in ['pick','place','stow','cancel','confirm_place']}
@@ -77,10 +114,56 @@ class CourseMission(TopologicalMission):
         self.create_subscription(Polygon,'/course/footprint',lambda m:setattr(self,'footprint',np.array([[p.x,p.y] for p in m.points])),10)
         self.create_subscription(PolygonStamped, '/course/footprint_stamped', self.measured_outline, 1)
         self.create_subscription(Odometry,'/odometry/filtered',self.odometry,10)
+        if self.field:
+            self.create_subscription(Odometry, '/course/hardware/odom' if self.real else '/odometry/filtered', self.observe_center_stop, qos_profile_sensor_data)
         self.create_subscription(OccupancyGrid,'/local_costmap/costmap',self.costmap,latched())
         if not self.field:
             self.create_subscription(PolygonStamped,'/local_costmap/published_footprint',self.local_pose,10)
+        if self.real:
+            self.create_subscription(String, '/course/native_turn_result', self.pick_turn_result, 5)
+            self.create_service(Trigger, '/mission/prepare_reset', self.prepare_reset)
         self.create_timer(.05,self.heartbeat)
+
+    def clear_workstations(self):
+        self.course_stage = 'outer'
+        self.completed = []
+        self.station = self.operation = self.arm_future = None
+        self.stage_time = 0.
+        self.mode = 'hold'
+        self.dock_command = Twist()
+        self.direct_handle = self.direct_future = self.direct_result = None
+        self.pending_direct_goal = self.direct_target = self.direct_nominal = None
+        self.canceling_direct_goal = False
+        self.bay = self.reverse_origin = self.run_started = self.resume_pose = None
+        self.dock_samples = 0
+        self.recovery = self.stopping_recovery = None
+        self.plan_started_ns = self.planner_rejection_ns = self.costmap_stamp_ns = 0
+        self.abort_check = None
+        self.field_targets = {}
+        self.bowl_stamp = -1.
+        self.field_normal = self.field_face = self.field_inspection = self.field_exit_heading = None
+        self.field_realign = self.inspect_here = self.pick_redocked = False
+        self.yaw_pid.reset()
+        self.still_since_ns = self.still_last_ns = None
+        self.pick_straight = False
+        self.pick_turn_done = False
+        self.pick_turn_request = None
+        self.align_point = self.tag_stamp = self.pick_lookahead_odom = self.finished_insert = None
+
+    def prepare_reset(self, _, response):
+        self.active = False
+        self.phase = 'resetting'
+        self.mode = 'hold'
+        self.dock_command = Twist()
+        self.message = '正在复位整套课程，等待重新建图'
+        self.heartbeat()
+        self.cancel_owned_goal()
+        self.stop_children()
+        self.publish()
+        response.success = True
+        response.message = self.message
+        return response
+
     def measured_outline(self, msg):
         points = np.array([[p.x, p.y] for p in msg.polygon.points])
         if msg.header.frame_id == 'base_link' and len(points) >= 3 and np.isfinite(points).all():
@@ -105,23 +188,83 @@ class CourseMission(TopologicalMission):
     def local_pose_fresh(self):
         stamp=getattr(self,'local_pose_stamp',None)
         return stamp is not None and ros_seconds(self)-self.local_pose_received<.7 and -.2<self.get_clock().now().nanoseconds/1e9-stamp<.7
+    def expected_station(self):
+        events = self.legs[min(len(self.corners), len(self.legs)-1)]['events']
+        if 'pick' not in self.completed:
+            return 'pick' if 'pick' in events else None
+        if 'place' not in self.completed:
+            return 'place'
+        return None
+
+    def near_square(self, target, square):
+        if target is None or square is None:
+            return False
+        delta = np.asarray(target['position'][:2]) - square['position'][:2]
+        return np.linalg.norm(delta) <= self.square_side / math.sqrt(2.)
+
+    def observe_squares(self, kind, squares, base):
+        key = kind + '_tape'
+        old = self.field_targets.get(key)
+        candidates = [square for square in squares
+                      if (old is None or self.near_square(square, old))
+                      and (kind != 'place' or not self.near_square(square, self.field_targets.get('pick_tape') or self.field_targets.get('restored_pick_site')))]
+        if candidates:
+            reference = old['position'][:2] if old else base
+            self.field_targets[key] = min(candidates, key=lambda square:
+                np.linalg.norm(np.asarray(square['position'][:2]) - reference))
+        return self.field_targets.get(key)
+
     def observed(self,m):
         self.observation=json.loads(m.data);self.obs_time=ros_seconds(self)
         if not self.field or self.observation.get('frame') != 'odom':return
         objects = self.observation['objects']
         piece, bowl = objects.get('workpiece'), objects.get('bowl')
-        piece = self.fresh_field_target('workpiece') or piece
-        if 'pick' not in self.completed and piece and bowl and np.linalg.norm(
-                np.asarray(piece['position'][:2]) - bowl['position'][:2]) < .12:
+        kind = self.expected_station() if self.active else None
+        square = (self.observe_squares(kind, objects.get('tapes', []), self.observation['observing_base'])
+                  if kind else None)
+        if kind == 'pick' and self.near_square(piece, square) and self.observation['stamp'] > (self.tag_stamp or -1):
+            self.field_targets['workpiece'] = piece
+            self.tag_stamp = self.observation['stamp']
+        if kind == 'pick' and self.near_square(bowl, square):
             self.field_targets['pickup_bowl'] = bowl
-        if bowl:
-            events = self.legs[len(self.corners)]['events']
-            station = 'pick' if 'pick' in events else 'place' if 'place' in events else None
-            if station is None and 'pick' in self.completed and 'place' not in self.completed:
-                station = 'place'
-            self.keepout.update(bowl, self.observation['stamp'], station, self.grid)
-        if bowl:
-            self.update_bowl(bowl, self.observation['stamp'])
+        if bowl and kind == 'place':
+            if not self.near_square(bowl, self.field_targets.get('pick_tape') or self.field_targets.get('restored_pick_site')):
+                if square is None or self.near_square(bowl, square):
+                    target = dict(bowl)
+                    if square is not None:
+                        target['position'] = [*square['position'][:2], bowl['position'][2]]
+                    self.record_place_bowl(target, self.observation['stamp'])
+        elif bowl and kind == 'pick':
+            self.keepout.update(bowl, self.observation['stamp'], 'pick', self.grid)
+            if self.near_square(bowl, square):
+                self.update_bowl(bowl, self.observation['stamp'])
+
+    def record_place_bowl(self, bowl, stamp):
+        if stamp <= self.bowl_stamp:
+            return
+        self.update_bowl(bowl, stamp)
+        if self.bowl_stamp == stamp:
+            self.keepout.update(bowl, stamp, 'place', self.grid)
+            self.field_targets['place_bowl'] = bowl
+
+    def place_surface(self, msg):
+        if not self.active or self.expected_station() != 'place' or self.course_stage not in (
+                'outer', 'drain_navigation', 'field_view', 'field_identify', 'dock'):
+            return
+        square = self.field_targets.get('place_tape')
+        if square is None:
+            return
+        stamp = Time.from_msg(msg.header.stamp)
+        try:
+            transform = matrix(self.tf.lookup_transform('odom', msg.header.frame_id, stamp))
+        except TransformException:
+            return
+        points = read_points_numpy(msg, field_names=['x', 'y', 'z'])
+        position = place_target_from_square(points @ transform[:3, :3].T + transform[:3, 3],
+                                            square['position'], **self.bowl_dimensions)
+        if position is not None:
+            self.record_place_bowl(dict(position=position, radius=self.bowl_dimensions['diameter']/2),
+                             stamp.nanoseconds / 1e9)
 
     def update_bowl(self, bowl, stamp):
         if self.operation == 'place' and self.course_stage in ('settle', 'manipulate'):
@@ -129,7 +272,7 @@ class CourseMission(TopologicalMission):
         if stamp <= self.bowl_stamp:
             return
         old = self.field_targets.get('bowl')
-        if self.operation == 'place' and old and np.linalg.norm(
+        if self.operation == 'place' and self.near_square(old, self.field_targets.get('place_tape')) and np.linalg.norm(
                 np.asarray(bowl['position']) - old['position']) > .12:
             return  # Keep tracking the same physical bowl during docking.
         self.field_targets['bowl'] = bowl
@@ -139,12 +282,14 @@ class CourseMission(TopologicalMission):
         if 'pick' in self.completed:
             return
         obs = json.loads(msg.data)
+        if not self.active or not self.near_square(obs['workpiece'], self.field_targets.get('pick_tape') or self.field_targets.get('restored_pick_site')):
+            return
         if self.tag_stamp is not None and obs['stamp'] <= self.tag_stamp:
             return
         self.tag_stamp = obs['stamp']
         self.field_targets['workpiece'] = obs['workpiece']
-        if (self.active and self.recovery is None and self.grid is not None
-                and self.course_stage in ('outer', 'field_view', 'field_read_tag', 'drain_navigation')
+        if (self.active and self.recovery is None and self.abort_check is None and self.grid is not None
+                and self.course_stage in ('field_view', 'field_identify')
                 and 'pick' in self.legs[len(self.corners)]['events']
                 and not self.traffic.get('stop_required', True)):
             try:
@@ -156,11 +301,25 @@ class CourseMission(TopologicalMission):
     def gimbal_updated(self, msg):
         self.gimbal_state = json.loads(msg.data)
         self.gimbal_time = ros_seconds(self)
-        bowl = self.gimbal_state.get('bowl_observation')
-        if self.field and self.operation == 'place' and bowl:
-            self.update_bowl(bowl, bowl['stamp'])
     def arm_update(self,m):self.arm_state=json.loads(m.data);self.arm_time=ros_seconds(self)
-    def odometry(self,m):self.speed=abs(m.twist.twist.linear.x)+abs(m.twist.twist.angular.z);self.odom_time=ros_seconds(self)
+    def odometry(self,m):
+        self.measured_yaw_rate = m.twist.twist.angular.z
+        self.speed=abs(m.twist.twist.linear.x)+abs(m.twist.twist.angular.z);self.odom_time=ros_seconds(self)
+    def observe_center_stop(self, msg):
+        if self.course_stage != 'settle':
+            return
+        stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
+        if self.still_last_ns is not None and stamp <= self.still_last_ns:
+            return
+        twist = msg.twist.twist
+        if (abs(twist.linear.x) > .002 or abs(twist.angular.z) > .002
+                or self.still_last_ns is None or stamp - self.still_last_ns > 150_000_000):
+            self.still_since_ns = None
+        elif self.still_since_ns is None:
+            self.still_since_ns = stamp
+        self.still_last_ns = stamp
+        self.still_received = ros_seconds(self)
+
     def costmap(self,m):
         o=m.info.origin;q=o.orientation;a=math.atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z))
         data=np.array(m.data).reshape(m.info.height,m.info.width)
@@ -168,6 +327,9 @@ class CourseMission(TopologicalMission):
         # inscribed inflation again would inflate the robot twice during docking.
         self.local_grid=ObservedGrid(np.where(data>=100,100,np.where(data<0,-1,0)),m.info.resolution,[o.position.x,o.position.y],a)
     def ready(self):
+        if getattr(self, 'real', False) and (not self.motion or not self.arm_state.get('ready', False) or
+                                             (not self.active and self.arm_state.get('payload_offset') is not None)):
+            return False
         if self.navigation_clearance is None:
             return False
         if self.field:
@@ -177,33 +339,102 @@ class CourseMission(TopologicalMission):
                     and bool(self.traffic))
         return (super().ready() and self.arm_state.get('ready', False)
                 and ros_seconds(self) - self.obs_time < 1. and self.local_pose_fresh())
+    def start(self, request, response):
+        response = super().start(request, response)
+        if response.success and self.real and self.field:
+            self.mode = 'hold'
+            self.transition('startup_stow')
+            self.message = '起步前收臂，底盘保持静止'
+        return response
+
+    def startup_stow(self):
+        client = self.arm_clients['stow']
+        if self.arm_future is None:
+            if client.service_is_ready():
+                self.arm_future = client.call_async(Trigger.Request())
+                self.message = '起步前等待本次收臂执行完成'
+            else:
+                self.message = '起步前等待机械臂收臂服务'
+            return
+        if not self.arm_future.done():
+            return
+        try:
+            reply = self.arm_future.result()
+        except Exception as error:
+            self.fail(f'起步收臂服务失败：{error}')
+            return
+        if not reply.success:
+            self.fail('起步收臂请求被拒绝：' + reply.message)
+            return
+        # Trigger acknowledges queueing. Only the terminal state of this
+        # particular request grants the chassis its first navigation goal.
+        if self.arm_state.get('stow_id') != reply.message:
+            return
+        if self.arm_state.get('phase') == 'stowed' and not self.arm_state.get('busy'):
+            self.arm_future = None
+            self.transition('outer')
+            self.message = '收臂完成，开始外圈导航'
+        elif self.arm_state.get('phase') == 'canceled':
+            self.fail('起步收臂已取消')
+
     def uses_chassis_outline(self):
         return (self.field and self.operation in ('pick', 'place') and self.course_stage in
-                ('drain_navigation', 'field_view', 'field_read_tag', 'field_cancel_view',
-                 'field_approach', 'dock', 'settle', 'manipulate', 'back_from_station', 'verify_place'))
+                ('drain_navigation', 'field_view', 'field_identify', 'field_cancel_view',
+                 'field_approach', 'dock', 'pick_turn', 'settle', 'manipulate', 'back_from_station', 'verify_place'))
 
     def heartbeat(self):
-        safe = self.active and self.arm_state.get('phase') != 'failed'
-        publish_json(self.control,{'mode':self.mode if safe else 'hold', 'chassis_only':self.uses_chassis_outline()})
+        safe = self.active and not self.controller_timing and self.arm_state.get('phase') != 'failed'
+        if not safe or self.mode == 'hold':
+            self.yaw_pid.reset()
+        control = {'mode': self.mode if safe else 'hold', 'chassis_only': self.uses_chassis_outline()}
+        if safe and self.mode == 'dock' and self.course_stage == 'pick_turn':
+            control['native_turn'] = self.pick_turn_request
+        publish_json(self.control, control)
         self.dock_pub.publish(self.dock_command if safe and self.mode=='dock' else Twist())
         tracking = self.field and self.active and 'pick' not in self.completed and (
             self.operation == 'pick' or 'pick' in self.legs[min(len(self.corners), len(self.legs)-1)]['events'])
         track_place = (self.field and self.active and self.operation == 'place'
-                       and self.course_stage in ('drain_navigation', 'field_approach', 'dock'))
+                       and self.course_stage in ('drain_navigation', 'field_approach', 'dock', 'settle'))
+        kind = self.expected_station() if self.field and self.active else None
+        searching = bool(kind and (self.course_stage == 'outer' or
+                         (self.course_stage in ('drain_navigation', 'field_view', 'field_identify')
+                          and self.field_normal is None)))
+        square = self.field_targets.get(kind + '_tape') if searching else None
+        seen_squares = (self.observation or {}).get('objects', {}).get('tapes', []) if square else []
+        square_visible = any(self.near_square(item, square) for item in seen_squares)
         publish_json(self.course_state,dict(stage=self.course_stage,completed=self.completed,operation=self.operation,
             mode=self.mode,arm=self.arm_state,station=self.station,bay=self.bay,message=self.status_message(),
             gimbal_bowl=(self.field_targets.get('bowl', {}).get('position')
                          if track_place or (tracking and self.operation == 'pick') else None),
+            gimbal_square=square['position'] if square else None, gimbal_find_square=searching,
+            gimbal_square_visible=square_visible,
             gimbal_place=track_place,
-            gimbal_track=track_place or (tracking and self.arm_state.get('phase') not in ('recenter_before_stow','carry_pose')),
+            gimbal_track=searching or track_place or (tracking and self.arm_state.get('phase') not in ('recenter_after_stow','carry_pose','carrying')),
             gimbal_hold=tracking and self.course_stage == 'manipulate'))
+    def stopped_on_odometry(self):
+        return (self.still_since_ns is not None and self.still_last_ns - self.still_since_ns >= 300_000_000
+                and ros_seconds(self) - self.still_received < .15)
+
+    def set_mission_period(self, seconds):
+        period_ns = round(seconds * 1e9)
+        if self.mission_timer.timer_period_ns != period_ns:
+            self.mission_timer.timer_period_ns = period_ns
+            self.mission_timer.reset()
+
     def transition(self,stage):
+        pick_docking = stage == 'dock' and self.field and self.operation == 'pick'
+        self.set_mission_period(self.docking['pick_control_period'] if pick_docking else self.MISSION_PERIOD)
+        if stage == 'settle':
+            self.still_since_ns = self.still_last_ns = None
+        self.yaw_pid.reset()
         self.course_stage=stage;self.stage_time=self.get_clock().now().nanoseconds/1e9;self.dock_command=Twist()
         self.get_logger().info('COURSE '+stage)
     def stop_children(self):
+        self.set_mission_period(self.MISSION_PERIOD)
         if getattr(self, 'recovery', None) and self.recovery['action']:
-            self.recovery['action'].cancel()
-        self.recovery = None
+            self.stopping_recovery = self.recovery['action']
+            self.stopping_recovery.cancel()
+        self.recovery = self.abort_check = None
         self.pending_direct_goal = None
         self.mode='hold';self.dock_command=Twist()
         if getattr(self,'direct_handle',None):self.direct_handle.cancel_goal_async()
@@ -254,27 +485,102 @@ class CourseMission(TopologicalMission):
         heading = math.atan2(pose[1, 0], pose[0, 0])
         if self.local_grid is None:
             return
-        if not swept_free(self.local_grid, chassis_footprint(), position, heading,
+        outline = self.footprint if self.arm_state.get('phase') == 'pregrasp_retreat' else chassis_footprint()
+        if not swept_free(self.local_grid, outline, position, heading,
                           np.empty((0, 2)), travel=direction * remaining, padding=.006):
             self.fail('工位直行路径被局部代价地图阻挡，底盘保持停止')
             return
         self.mode = 'dock'
         self.dock_command.linear.x = direction * min(self.docking['insert_speed'], max(.003, remaining))
 
+    def planner_log(self, msg):
+        if msg.name.rsplit('.', 1)[-1] == 'planner_server' and 'starting point in lethal space' in msg.msg.lower():
+            self.planner_rejection_ns = Time.from_msg(msg.stamp).nanoseconds
+
+    def navigate(self, target, angle, kind):
+        self.plan_started_ns = self.get_clock().now().nanoseconds
+        return super().navigate(target, angle, kind)
+
+    def navigate_mapped_corner(self):
+        count = len(self.corners)
+        if not self.field or self.expected_station() is not None:
+            # Explore this edge until its required station has been observed and serviced.
+            return False
+        inset = max(self.get_parameter('preferred_wall_clearance').value, self.navigation_clearance)
+        match = self.grid.mapped_outer_corners(self.start_pose, self.corners, inset)
+        if match is None:
+            return False
+        corners, headings = match
+        # A short local bend may have prematurely advanced the route. Revisit that
+        # physical corner without adding a fifth turn or replaying the station.
+        repair = count > 0 and np.linalg.norm(self.corners[-1]['pose'][:2] - corners[count-1]) > 2*inset
+        index = count-1 if repair else count
+        if index == len(corners):
+            return False
+        nominal = corners[index]
+        cm = self.center_costmap
+        span = math.ceil(inset / cm.resolution)
+        cells = np.arange(-span, span+1)
+        offsets = np.stack(np.meshgrid(cells, cells), axis=-1).reshape(-1, 2)
+        points = cm.centers(nominal)[0] + offsets * cm.resolution
+        distance = np.linalg.norm(points-nominal, axis=1)
+        valid = ((distance <= inset) & (self.grid.distance(points) >= self.navigation_clearance)
+                 & cm.free(points, excluded=self.rejected_goals))
+        if not valid.any():
+            return False
+        target = points[np.argmin(np.where(valid, distance, np.inf))]
+        self.get_logger().info(f"SLAM 外墙匹配 {self.route['transitions'][index]['id']} "
+                               f"车心目标 {target.tolist()}，修正此前转角={repair}")
+        self.navigate(target, headings[index], 'rejoin_corner' if repair else 'corner')
+        return True
+
+    def finish_semantic_goal(self, goal):
+        if goal['kind'] == 'rejoin_corner':
+            self.corners[-1]['pose'] = [goal['x'], goal['y'], goal['yaw']]
+            self.heading = goal['yaw']
+            self.rejected_goals.clear()
+            return
+        super().finish_semantic_goal(goal)
+
+    def on_center_costmap(self, msg):
+        super().on_center_costmap(msg)
+        self.costmap_stamp_ns = Time.from_msg(msg.header.stamp).nanoseconds
+
+    def check_aborted_start(self, resume, reason):
+        self.abort_check = (resume, reason, self.get_clock().now().nanoseconds)
+        self.mode = 'hold'
+        self.message = '导航中止，等待最新全局图核查起点'
+
+    def finish_abort_check(self):
+        resume, reason, stamp = self.abort_check
+        planner_blocked = 0 < self.plan_started_ns <= self.planner_rejection_ns
+        if not planner_blocked and self.costmap_stamp_ns <= stamp:
+            return
+        self.abort_check = None
+        if planner_blocked or self.start_blocked():
+            goal = self.goal.copy() if resume == 'outer_goal' else dict(zip(('x','y'), self.direct_target))
+            self.begin_recovery(resume, goal)
+            if resume == 'outer_goal':
+                self.goal = self.result = self.nav_handle = None
+        elif resume == 'outer_goal':
+            super().reselect_outer_goal(reason)
+        else:
+            self.handle_direct_endpoint()
+
     def start_blocked(self):
         return self.field and self.center_costmap is not None and center_cost(self.center_costmap, self.pose()[0]) >= 253
 
     def begin_recovery(self, resume, goal=None):
-        self.recovery = dict(resume=resume, goal=goal, action=None, target=None, translating=False)
+        self.recovery = dict(resume=resume, goal=goal, action=None, target=None, translating=False,
+                             rebuild=True, clear_future=None, cleared_ns=None)
         self.mode = 'hold'
         self.phase = 'recovering_start'
         self.message = '全局车心起点不可用，保留任务目标并查找局部出口'
         self.get_logger().warn(f"START_RECOVERY stage={self.course_stage} resume={resume} goal={goal}")
 
     def reselect_outer_goal(self, reason):
-        if self.start_blocked() and not self.canceling_invalid_goal:
-            self.begin_recovery('outer_goal', self.goal.copy())
-            self.goal = self.result = self.nav_handle = None
+        if self.field and not self.canceling_invalid_goal:
+            self.check_aborted_start('outer_goal', reason)
             return
         super().reselect_outer_goal(reason)
 
@@ -292,6 +598,26 @@ class CourseMission(TopologicalMission):
                 action.cancel()
             self.message = '脱困等待地图'
             return
+        if state['rebuild']:
+            self.message = '停车，等待 Nav2 从 SLAM 地图重建全局代价地图'
+            if state['clear_future'] is None:
+                if self.clear_global.service_is_ready():
+                    state['clear_future'] = self.clear_global.call_async(ClearEntireCostmap.Request())
+                return
+            future = state['clear_future']
+            if not future.done():
+                return
+            if future.cancelled() or future.exception() is not None or future.result() is None:
+                self.fail('全局代价地图重建服务失败')
+                return
+            if state['cleared_ns'] is None:
+                state['cleared_ns'] = self.get_clock().now().nanoseconds
+            if self.costmap_stamp_ns <= state['cleared_ns']:
+                return
+            start, _ = self.pose()
+            self.get_logger().info(f'START_RECHECK pose={start.tolist()} cost={center_cost(self.center_costmap, start)} '
+                                   f'map_stamp_ns={self.costmap_stamp_ns}')
+            state['rebuild'] = False
         start, heading = self.pose()
         odom = matrix(self.tf.lookup_transform('odom', 'base_link', Time()))
         pos = odom[:2, 3]
@@ -378,38 +704,80 @@ class CourseMission(TopologicalMission):
         self.mode = 'nav'
 
     def direct_goal(self,position,angle):
+        self.direct_in_range = False
         self.direct_nominal = (position, angle)
         if self.start_blocked():
             self.pending_direct_goal = None
             self.begin_recovery('direct', dict(x=position[0], y=position[1]))
             return
         target = self.nearby_destination(position)
+        if self.course_stage == 'field_view' and self.endpoint_invalid(position):
+            radius = self.docking['inspection_distance']
+            view_axis = np.array([math.cos(angle), math.sin(angle)])
+            station = np.asarray(position) + radius * view_axis
+            cm = self.center_costmap
+            if target is None and cm is not None:
+                # Other views of the same station at the configured observation distance.
+                count = math.ceil(2 * math.pi * radius / cm.resolution)
+                angles = angle + np.arange(count) * (2 * math.pi / count)
+                views = station - radius * np.column_stack((np.cos(angles), np.sin(angles)))
+                views = views[cm.free(views, excluded=self.rejected_goals)]
+                if len(views):
+                    target = views[np.argmin(np.linalg.norm(views - position, axis=1))]
+            if target is not None:
+                angle = math.atan2(station[1] - target[1], station[0] - target[0])
         if target is None:
             self.pending_direct_goal = self.direct_nominal
             self.mode = 'hold'
-            self.message = '等待工位附近出现已探明且可通行的新目标'
+            self.message = '等待工位附近出现可通行的替代目标'
             return
+        self.controller_timing = ''
+        self.plan_started_ns = self.get_clock().now().nanoseconds
+        self.direct_yaw = angle
         self.direct_target = target
         self.canceling_direct_goal = False
-        self.message = 'Nav2 正在前往已探明的工位目标'
+        self.message = 'Nav2 正在前往工位目标'
         self.phase = 'running'
         self.pending_direct_goal = None
+        if np.linalg.norm(target - self.pose()[0]) <= MIN_SEMANTIC_DISTANCE:
+            self.direct_in_range = True
+            self.mode = 'hold'
+            self.message = '已在工位导航点 10 cm 内，转入下一阶段'
+            return
         from geometry_msgs.msg import PoseStamped
         pose=PoseStamped();pose.header.frame_id='map';pose.header.stamp=self.get_clock().now().to_msg();pose.pose.position.x=float(target[0]);pose.pose.position.y=float(target[1]);pose.pose.orientation.z=math.sin(angle/2);pose.pose.orientation.w=math.cos(angle/2)
         self.direct_future=self.nav.send_goal_async(NavigateToPose.Goal(pose=pose));self.mode='nav'
 
+    def reported_goal(self):
+        if self.direct_target is not None and (self.direct_result is not None or
+                self.direct_future is not None or self.course_stage in
+                ('field_view', 'field_approach', 'field_leave_pick', 'park_enter', 'park_exit')):
+            return dict(x=float(self.direct_target[0]), y=float(self.direct_target[1]),
+                        yaw=self.direct_yaw, kind=self.course_stage)
+        return super().reported_goal()
+
     def reselect_direct_goal(self):
-        if self.start_blocked() and not self.canceling_direct_goal:
+        if self.field and not self.canceling_direct_goal:
             self.direct_handle = self.direct_result = None
-            self.begin_recovery('direct', dict(x=self.direct_target[0], y=self.direct_target[1]))
+            self.check_aborted_start('direct', '工位导航动作未完成')
             return
-        self.remember_rejection(self.direct_target, '工位导航目标失效或 Nav2 未能到达')
+        self.handle_direct_endpoint()
+
+    def handle_direct_endpoint(self):
+        if not self.endpoint_invalid(self.direct_target):
+            self.direct_handle = self.direct_result = None
+            self.fail('工位导航动作未完成；终点未证实禁行，保留原目标并停车')
+            return
+        self.remember_rejection(self.direct_target, '工位终点已变成禁行格')
         self.pending_direct_goal = self.direct_nominal
         self.direct_handle = self.direct_result = None
         self.canceling_direct_goal = False
         self.mode = 'hold'
 
     def direct_done(self):
+        if getattr(self, "direct_in_range", False):
+            self.direct_in_range = False
+            return True
         if self.pending_direct_goal is not None:
             self.direct_goal(*self.pending_direct_goal)
             return False
@@ -433,19 +801,12 @@ class CourseMission(TopologicalMission):
 
     def field_target(self):
         key = 'workpiece' if self.operation == 'pick' else 'bowl'
-        return key, self.field_targets.get(key)
+        return key, self.field_targets.get('place_bowl' if self.operation == 'place' else key)
 
     def field_goal(self, target, normal, distance, transform):
         xy, heading = docking_pose(target['position'], normal, distance)
         p = transform @ np.array([*xy, 0., 1.])
         return p[:2], heading + math.atan2(transform[1, 0], transform[0, 0])
-
-    def fresh_field_target(self, key):
-        target = self.field_targets.get(key)
-        if key == 'workpiece':
-            return target
-        # First acquisition of a bowl must come from the current observation.
-        return target if key in (self.observation or {}).get('objects', {}) else None
 
     def select_field_face(self, kind, target):
         p, _ = self.pose()
@@ -459,7 +820,7 @@ class CourseMission(TopologicalMission):
         candidates = []
         for normal in normals:
             near, _ = self.field_goal(target, normal, self.docking['approach_distance'], odom_to_map)
-            if self.grid.distance([near])[0] < self.chassis_clearance:
+            if self.center_costmap is None or not self.center_costmap.free(near, allow_unknown=True)[0]:
                 continue
             candidates.append((float(np.linalg.norm(near - p)), normal))
         if not candidates:return False
@@ -482,6 +843,23 @@ class CourseMission(TopologicalMission):
         self.field_inspection = None
         self.inspect_here = False
         self.align_point = None
+        self.pick_straight = False
+        _, target = self.field_target()
+        pose = matrix(self.tf.lookup_transform('odom', 'base_link', Time()))
+        dx, dy, heading = self.docking_error(target, pose)
+        lead = self.docking['pick_lookahead']
+        fits = straight_pick_fits(dx, dy, heading, self.docking['pick_distance'], self.pick_side_room)
+        if not fits and dx <= max(lead, abs(dy)):
+            # A side view can already be on the parking plane. Approach the
+            # selected face from its normal before handing off to visual tracking.
+            normal = target['yaw'] + self.field_face * math.pi / 2
+            goal, yaw = self.field_goal(target, normal, self.docking['approach_distance'],
+                                       matrix(self.tf.lookup_transform('map', 'odom', Time())))
+            self.transition('field_approach')
+            self.direct_goal(goal, yaw)
+            self.heartbeat()
+            self.get_logger().info(f'PICK_STAGE dx={dx:.4f} dy={dy:.4f} heading={heading:.4f}')
+            return
         self.transition('dock')
         self.field_dock()
         self.heartbeat()
@@ -489,30 +867,61 @@ class CourseMission(TopologicalMission):
                                f'v={self.dock_command.linear.x:.4f} w={self.dock_command.angular.z:.4f}')
 
     def begin_field_station(self):
-        leg = self.legs[len(self.corners)]
-        kind = 'pick' if 'pick' in leg['events'] and 'pick' not in self.completed else (
-            'place' if 'place' in leg['events'] and 'pick' in self.completed and 'place' not in self.completed else None)
-        if not kind:return False
-        key = 'workpiece' if kind == 'pick' else 'bowl'
-        target = self.fresh_field_target(key)
-        if target and self.select_field_face(kind, target):
-            if kind == 'pick':
-                self.start_pick_dock()
-                return True
+        kind = self.expected_station()
+        square = self.field_targets.get(kind + '_tape') if kind else None
+        if kind == 'place' and 'place_bowl' in self.field_targets:
+            self.operation = kind
+            self.field_inspection = None
             self.pause_outer()
             return True
-        bowl = self.fresh_field_target('bowl')
-        if kind != 'pick' or not bowl:return False
+        if kind == 'place' and 'place' not in self.legs[min(len(self.corners), len(self.legs)-1)]['events']:
+            return False
+        if square is None:
+            return False
         transform = matrix(self.tf.lookup_transform('odom', 'base_link', Time()))
-        delta = transform[:2, 3] - bowl['position'][:2]
-        if np.linalg.norm(delta) > self.cfg['station_search_range']:return False
-        bearing = math.atan2(delta[1], delta[0])
+        delta = transform[:2, 3] - square['position'][:2]
+        radius = np.linalg.norm(delta)
+        self.operation = kind
+        self.field_normal = self.field_face = None
+        if kind == 'place':
+            self.field_targets.pop('bowl', None)
         distance = self.docking['inspection_distance']
-        self.field_inspection = (bowl, bearing, distance)
-        self.inspect_here = True
-        self.operation = 'pick'
+        self.inspect_here = radius <= distance
+        self.field_inspection = (square, math.atan2(delta[1], delta[0]), distance)
+        self.message = '发现取物方框，开始对接' if kind == 'pick' else '发现放置方框，开始对接'
         self.pause_outer()
         return True
+
+    def acquire_dock_target(self):
+        _, target = self.field_target()
+        if target is not None and self.operation == 'place':
+            self.field_inspection = None
+            self.inspect_here = False
+            if self.course_stage == 'field_view':
+                self.cancel_place_view()
+            else:
+                self.transition('drain_navigation')
+            return True
+        if target is None or not self.select_field_face(self.operation, target):
+            return False
+        self.field_inspection = None
+        self.inspect_here = False
+        if self.operation == 'pick':
+            self.start_pick_dock()
+        else:
+            self.transition('drain_navigation')
+        return True
+
+    def cancel_place_view(self):
+        self.pending_direct_goal = None
+        self.direct_in_range = False
+        self.mode = 'hold'
+        if self.direct_handle is not None:
+            self.direct_handle.cancel_goal_async()
+        elif self.direct_future is not None:
+            self.direct_future.add_done_callback(lambda f: f.result().cancel_goal_async()
+                                                if f.result() and f.result().accepted else None)
+        self.transition('field_cancel_view')
 
     def start_field_view(self):
         target, normal, distance = self.field_inspection
@@ -539,32 +948,54 @@ class CourseMission(TopologicalMission):
         dy = float(goal @ np.array([-forward_axis[1], forward_axis[0]]))
         return dx, dy, heading
 
+    def pick_turn_result(self, message):
+        result = json.loads(message.data)
+        if (not self.active or self.course_stage != 'pick_turn' or not self.pick_turn_request
+                or result.get('token') != self.pick_turn_request['token']):
+            return
+        self.pick_turn_request = None
+        self.mode = 'hold'
+        self.get_logger().info('PICK_TURN_RESULT ' + json.dumps(result))
+        if 'error' in result:
+            self.fail('取物单次转向失败：' + result['error'])
+            return
+        self.pick_turn_done = True
+        self.transition('settle')
+
+    def align_stopped_pick(self, dx, dy, error):
+        # Freeze one signed target after standstill. NativeDrive runs the same
+        # measure_turn() as the standalone Create 3 test and reports settled yaw.
+        if not self.pick_turn_done:
+            if abs(dy) < self.pick_side_room and abs(math.degrees(error)) > 1.:
+                self.pick_turn_request = dict(token=uuid.uuid4().hex, turn_deg=math.degrees(error))
+                self.transition('pick_turn')
+                self.mode = 'dock'
+                self.message = f'取物停车后单次转向 {math.degrees(error):+.2f}°'
+                self.get_logger().info('PICK_TURN_REQUEST ' + json.dumps(self.pick_turn_request))
+                return True
+            self.pick_turn_done = True
+        if dx > self.cfg['docking_tolerance'] and straight_pick_fits(
+                dx, dy, error, self.docking['pick_distance'], self.pick_side_room):
+            self.pick_straight = True
+            self.transition('dock')
+            return True
+        return False
+
     def field_dock(self):
         self.mode = 'dock'
         self.dock_command = Twist()
         _, target = self.field_target()
         picking = self.operation == 'pick'
         if not target:
+            self.yaw_pid.reset()
             self.message = '等待识别工位'
             return
         odom_from_base = matrix(self.tf.lookup_transform('odom', 'base_link', Time()))
         dx, dy, heading = self.docking_error(target, odom_from_base)
-        tolerance = self.docking['position_tolerance']
-        lateral_ok = abs(dy) <= tolerance
-        coarse = math.hypot(dx, dy) <= tolerance
-        if picking:
-            # Bound the swept lateral error without letting cross-track and yaw
-            # errors cancel. A backward-facing chassis cannot insert forward.
-            arm_range = self.docking['pick_distance'] + dx
-            swept_offset = abs(dy) + arm_range * abs(math.sin(heading))
-            lateral_ok = abs(dy) < self.pick_side_room
-            arrived = (coarse and abs(dx) <= self.cfg['docking_tolerance']
-                       and math.cos(heading) > 0. and swept_offset < self.pick_side_room)
-        else:
-            arrived = abs(dx) <= self.cfg['docking_tolerance']
         if not picking:
+            arrived = abs(dx) <= self.cfg['docking_tolerance']
             cmd = Twist()
-            cmd.angular.z = float(np.clip(1.5 * heading, -.2, .2))
+            cmd.angular.z = self.yaw_pid.command(heading, self.measured_yaw_rate, ros_seconds(self), .2)
             if arrived and abs(heading) * self.arm_state['pick_record']['distance'] <= self.cfg['docking_tolerance']:
                 self.mode = 'hold'
                 self.station = dict(frame='odom', stage='place', stamp=self.get_clock().now().nanoseconds,
@@ -576,47 +1007,50 @@ class CourseMission(TopologicalMission):
                 if self.dock_safe(cmd):
                     self.dock_command = cmd
             return
-        if self.align_point is None and arrived:
+        fits = straight_pick_fits(dx, dy, heading, self.docking['pick_distance'], self.pick_side_room)
+        can_align = getattr(self, 'real', False) and not self.pick_turn_done
+        if (dx <= self.cfg['docking_tolerance'] or
+                (can_align and not fits and (self.pick_straight or dx <= self.docking['position_tolerance']))):
+            if (not fits and not can_align) or dx < -self.docking['position_tolerance']:
+                self.fail(f'取物停车平面已到，直行未对准：纵向 {dx:.3f} m，横向 {dy:.3f} m，轴差 {math.degrees(heading):+.1f}°')
+                return
             self.mode = 'hold'
             self.station = None
-            if picking:
-                self.get_logger().info('PICK_DOCK ' + json.dumps(dict(
-                    stamp=self.get_clock().now().nanoseconds, tag_stamp=self.tag_stamp,
-                    target_odom=target, base_odom=odom_from_base.tolist(),
-                    face=self.field_face, dx=dx, dy=dy, heading=heading,
-                    swept_offset=swept_offset, side_room=self.pick_side_room)))
+            self.get_logger().info('PICK_DOCK ' + json.dumps(dict(
+                stamp=self.get_clock().now().nanoseconds, tag_stamp=self.tag_stamp,
+                target_odom=target, base_odom=odom_from_base.tolist(),
+                face=self.field_face, dx=dx, dy=dy, heading=heading,
+                handoff=('parking_plane_reached' if dx <= self.cfg['docking_tolerance'] else 'stop_for_axis_correction'))))
             self.transition('settle')
             return
-        cmd = Twist()
-        if picking:
-            # Project onto the selected face normal and follow a point ahead of
-            # the projection. Clamp it at the parking point, also on new frames.
-            lead = min(max(0., dx), self.docking['pick_lookahead'])
-            along = np.array([math.cos(heading), math.sin(heading)])
-            side = np.array([-along[1], along[0]])
-            point = lead * along + dy * side
-            self.pick_lookahead_odom = odom_from_base[:2, :2] @ point + odom_from_base[:2, 3]
-            error = math.atan2(point[1], point[0])
-            if abs(dx) <= self.cfg['docking_tolerance'] and lateral_ok:
-                error = heading
-            elif dx <= 0.:
-                self.fail('取物面前已无前向并线空间，当前姿态不能直行插入')
-                return
-            else:
-                speed = min(self.docking['pick_max_speed'], .75 * dx)
-                # Approach speed follows the lookahead bearing. Finger clearance
-                # applies at the handoff, once straight insertion is imminent.
-                cmd.linear.x = speed * max(0., math.cos(error))**4
-            cmd.angular.z = float(np.clip(1.5 * error, -.20, .20))
-            if self.dock_safe(cmd):
-                self.dock_command = cmd
-                self.message = '沿取物面法线并线对接'
-            else:
-                self.message = '对接路径有障碍，保持停车'
-            self.get_logger().info(f'PICK_TRACK tag={self.tag_stamp} dx={dx:.4f} dy={dy:.4f} '
-                                   f'heading={heading:.4f} v={self.dock_command.linear.x:.4f} '
-                                   f'w={self.dock_command.angular.z:.4f}', throttle_duration_sec=1.)
+        if not fits and (self.pick_straight or dx <= self.docking['position_tolerance']):
+            self.fail(f'取物末段无法沿当前车头直行：纵向 {dx:.3f} m，横向 {dy:.3f} m，轴差 {math.degrees(heading):+.1f}°')
             return
+        cmd = Twist()
+        # Keep looking along the approach line even when the stopping plane is close.
+        along = np.array([math.cos(heading), math.sin(heading)])
+        side = np.array([-along[1], along[0]])
+        point = self.docking['pick_lookahead'] * along + dy * side
+        self.pick_lookahead_odom = odom_from_base[:2, :2] @ point + odom_from_base[:2, 3]
+        error = math.atan2(point[1], point[0])
+        speed = min(self.docking['pick_max_speed'], .75 * dx)
+        cmd.linear.x = speed * max(0., math.cos(error))**4
+        if dx <= self.docking['pick_lookahead'] and fits:
+            self.pick_straight = True
+        if self.pick_straight:
+            cmd.linear.x = speed
+        else:
+            cmd.angular.z = self.yaw_pid.command(error, self.measured_yaw_rate, ros_seconds(self), .2)
+        if self.dock_safe(cmd):
+            self.dock_command = cmd
+            self.message = '沿取物面法线并线对接'
+        else:
+            self.yaw_pid.reset()
+            self.message = '对接路径有障碍，保持停车'
+        self.get_logger().info(f'PICK_TRACK tag={self.tag_stamp} dx={dx:.4f} dy={dy:.4f} '
+                               f'heading={heading:.4f} v={self.dock_command.linear.x:.4f} '
+                               f'w={self.dock_command.angular.z:.4f}', throttle_duration_sec=1.)
+
     def field_step(self, stage):
         if stage == 'field_leave_pick':
             self.mode = 'nav'
@@ -630,29 +1064,30 @@ class CourseMission(TopologicalMission):
             return True
         if stage == 'field_cancel_view':
             self.mode = 'hold'
-            if self.direct_result.done():
+            if self.direct_future is not None:
+                if not self.direct_future.done():
+                    return True
+                handle = self.direct_future.result()
+                self.direct_future = None
+                if handle and handle.accepted:
+                    self.direct_result = handle.get_result_async()
+            if self.direct_result is None or self.direct_result.done():
                 self.direct_result = self.direct_handle = None
                 self.transition('drain_navigation')
             return True
         if stage == 'field_view':
             self.mode = 'nav'
+            if self.operation == 'place' and self.acquire_dock_target():
+                return True
             arrived = self.direct_done()
-            target = self.fresh_field_target('workpiece')
-            if target and self.select_field_face('pick', target):
-                self.start_pick_dock()
+            if self.active and self.operation == 'pick' and self.acquire_dock_target():
                 return True
             if arrived:
                 self.mode = 'hold'
-                self.transition('field_read_tag')
+                self.transition('field_identify')
             return True
-        if stage == 'field_read_tag':
-            target = self.fresh_field_target('workpiece')
-            if target and self.select_field_face('pick', target):
-                self.start_pick_dock()
-            elif (self.gimbal_state.get('frame_stamp', -1.) > self.stage_time
-                  and self.gimbal_state.get('inspected')):
-                if self.field_inspection:self.start_field_view()
-                else:self.fail('已补拍取物台，仍无法识别工件标签朝向')
+        if stage == 'field_identify':
+            self.acquire_dock_target()
             return True
         if stage == 'field_approach':
             self.mode = 'nav'
@@ -664,9 +1099,13 @@ class CourseMission(TopologicalMission):
         if stage == 'dock':
             self.field_dock()
             return True
+        if stage == 'pick_turn':
+            self.mode = 'dock'
+            self.dock_command = Twist()
+            return True
         if stage == 'settle':
             self.mode = 'hold'
-            if self.speed > .01 or ros_seconds(self) - self.odom_time > .5:
+            if not self.stopped_on_odometry():
                 return True
             if self.arm_state.get('busy'):
                 return True
@@ -676,6 +1115,18 @@ class CourseMission(TopologicalMission):
                 self.station = dict(frame='odom', stage=self.operation, stamp=self.get_clock().now().nanoseconds,
                                     objects={key:target})
                 if self.operation == 'pick':
+                    pose = matrix(self.tf.lookup_transform('odom', 'base_link', Time()))
+                    dx, dy, error = self.docking_error(target, pose)
+                    if self.real:
+                        if self.align_stopped_pick(dx, dy, error):
+                            self.station = None
+                            return True
+                    if (abs(dx) > self.docking['position_tolerance'] or not straight_pick_fits(
+                            dx, dy, error, self.docking['pick_distance'], self.pick_side_room)):
+                        self.station = None
+                        self.fail(f'停稳后直行未对准：纵向 {dx:.3f} m，横向 {dy:.3f} m，轴差 {math.degrees(error):+.1f}°')
+                        return True
+                    self.get_logger().info(f'停车时取物面轴线偏差 {math.degrees(error):+.2f}°')
                     bowl = self.field_targets.get('pickup_bowl') or self.field_targets.get('bowl')
                     if bowl is not None:
                         self.station['objects']['bowl'] = bowl
@@ -704,6 +1155,12 @@ class CourseMission(TopologicalMission):
         if not self.active:self.mode='hold';return
         if self.arm_state.get('phase') == 'failed':
             self.fail(str(self.arm_state.get('error') or 'Arm operation failed'));return
+        if self.course_stage == 'startup_stow':
+            self.startup_stow()
+            return
+        if self.field and self.abort_check is not None:
+            self.finish_abort_check()
+            return
         if self.field and self.recovery is not None:
             self.recovery_step()
             return
@@ -767,19 +1224,23 @@ class CourseMission(TopologicalMission):
             self.result=self.nav_handle=self.sending=None;self.goal=None
             if (not rolling and self.speed>.01) or ros_seconds(self)-self.odom_time>.5:return
             if self.field:
-                if self.inspect_here:
-                    self.inspect_here = False
-                    self.mode = 'hold'
-                    self.transition('field_read_tag')
-                    return
                 if self.field_inspection:
-                    candidate = self.fresh_field_target('workpiece')
-                    if candidate and self.select_field_face('pick', candidate):
+                    if self.acquire_dock_target():
+                        return
+                    if self.inspect_here:
                         self.field_inspection = None
+                        self.inspect_here = False
+                        self.mode = 'hold'
+                        self.transition('field_identify')
                     else:
                         self.start_field_view()
-                        return
+                    return
                 _, target = self.field_target()
+                if self.operation == 'place' and target is not None:
+                    self.dock_command = Twist()
+                    self.transition('dock')
+                    self.field_dock()
+                    return
                 goal, heading = self.field_goal(target, self.field_normal, self.docking['approach_distance'],
                                                 matrix(self.tf.lookup_transform('map', 'odom', Time())))
                 position, angle = self.pose()
@@ -808,7 +1269,7 @@ class CourseMission(TopologicalMission):
             # begin a grasp from a box-only estimate or continue inside 0.5 m.
             distance=self.cfg['docking_cube_distance'] if cube_confirmed else .5
             error=p[0]-distance
-            cmd=Twist();cmd.angular.z=float(np.clip(1.5*angle,-self.cfg['docking_yaw_speed'],self.cfg['docking_yaw_speed']))
+            cmd=Twist();cmd.angular.z=self.yaw_pid.command(angle, self.measured_yaw_rate, ros_seconds(self), self.cfg['docking_yaw_speed'])
             if abs(angle)<.12:cmd.linear.x=float(np.clip(.5*error,-.025,self.cfg['docking_speed']))
             if not self.dock_safe(cmd):self.dock_command=Twist();self.message='Docking sweep blocked; holding';return
             self.dock_command=cmd
@@ -827,7 +1288,7 @@ class CourseMission(TopologicalMission):
             self.mode='hold'
             if self.field:
                 phase = self.arm_state.get('phase', 'queued')
-                if (self.operation, phase) in (('pick','base_insert'), ('place','release_retreat')) and self.arm_state.get('base_insert'):
+                if (self.operation, phase) in (('pick','base_insert'), ('pick','pregrasp_retreat'), ('place','release_retreat')) and self.arm_state.get('base_insert'):
                     self.insert_with_base(self.arm_state['base_insert'])
                     return
                 self.message = ('取物：用相机更新工件位置，用同一时刻的 TF 核对双指对齐'
@@ -892,7 +1353,7 @@ class CourseMission(TopologicalMission):
                 # Returning to the place station would add an unnecessary backtrack.
                 self.direct_goal(self.start_pose[:2],self.start_pose[2])
             else:
-                cmd=Twist();cmd.linear.x=-.035;cmd.angular.z=float(np.clip(angle_difference(self.bay['yaw'],a),-.15,.15))
+                cmd=Twist();cmd.linear.x=-.035;cmd.angular.z=self.yaw_pid.command(angle_difference(self.bay['yaw'], a), self.measured_yaw_rate, ros_seconds(self), .15)
                 self.dock_command=cmd if self.dock_safe(cmd) else Twist()
         elif stage=='return_start':
             self.mode='nav'

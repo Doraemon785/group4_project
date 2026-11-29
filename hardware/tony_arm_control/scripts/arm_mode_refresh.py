@@ -15,7 +15,7 @@ from std_srvs.srv import SetBool, Trigger
 from controller_manager_msgs.srv import ListControllers, SwitchController
 from interbotix_xs_msgs.srv import RegisterValues
 
-NAMES = ('waist', 'shoulder', 'elbow', 'wrist_angle')
+NAMES = ('waist', 'shoulder', 'elbow', 'wrist_angle', 'gripper')
 
 class Manager(Node):
     def __init__(self):
@@ -107,7 +107,7 @@ class Manager(Node):
             if prior_mode=='direct':
                 q=SwitchController.Request();q.strictness=SwitchController.Request.STRICT;q.timeout.sec=5;q.deactivate_controllers=['arm_controller']
                 if not self.call(self.switch,q).ok or self.state()!='inactive': raise RuntimeError('could not restore direct mode')
-            self.mode='direct' if prior_mode=='direct' else 'moveit';self.publish();res.success=True;res.message='控制器已刷新，关节扭矩已核对'
+            self.mode='direct' if prior_mode=='direct' else 'moveit';self.publish();res.success=True;res.message='控制器已刷新，四轴和夹爪扭矩已核对'
         except Exception as exc:
             self.mode='error';self.publish();res.message=str(exc)
         finally:self.lock.release()

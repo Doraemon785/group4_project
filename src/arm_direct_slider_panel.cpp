@@ -9,6 +9,9 @@
 #include <QComboBox>
 #include <QPushButton>
 #include <QShortcut>
+#include <QMainWindow>
+#include <QToolBar>
+#include <rviz_common/window_manager_interface.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 #include <std_srvs/srv/trigger.hpp>
@@ -53,6 +56,16 @@ public:
  }
  void onInitialize() override {
   node_=getDisplayContext()->getRosNodeAbstraction().lock()->get_raw_node();
+  auto *frame = qobject_cast<QMainWindow *>(getDisplayContext()->getWindowManager()->getParentWindow());
+  if (frame) {
+    auto *toolbar = new QToolBar(QString::fromUtf8("机械臂"), frame);
+    toolbar->setObjectName("ArmDebugToolbar");
+    frame->addToolBar(Qt::TopToolBarArea, toolbar);
+    auto *action = toolbar->addAction(QString::fromUtf8("复位机械臂"));
+    action->setToolTip(QString::fromUtf8("托稳机械臂后点击，刷新轨迹控制后端并核对舵机持位"));
+    connect(action, &QAction::triggered, refresh_, &QPushButton::click);
+    connect(this, &QObject::destroyed, toolbar, &QObject::deleteLater);
+  }
   pid_->initialize(node_);
   mode_client_=node_->create_client<std_srvs::srv::SetBool>("/arm_debug/set_direct");
   refresh_client_=node_->create_client<std_srvs::srv::Trigger>("/arm_debug/refresh");

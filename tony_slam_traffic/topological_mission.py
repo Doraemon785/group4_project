@@ -23,19 +23,25 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener, TransformException
 from visualization_msgs.msg import Marker, MarkerArray
 from .common import ros_seconds, latched, publish_json, matrix
-from .topology_geometry import CenterCostmap, ObservedGrid, yaw
+from .start_recovery import center_cost
+from .topology_geometry import CenterCostmap, ObservedGrid, yaw, MIN_SEMANTIC_DISTANCE
 from .footprint import padded_radius, projected_footprint
 from ament_index_python.packages import get_package_share_directory
 
 
 class TopologicalMission(Node):
+    MISSION_PERIOD = 0.25
+
     def __init__(self):
         super().__init__('topological_mission')
         self.declare_parameter('route_file', '')
         for key, value in dict(preferred_wall_clearance=.38, global_footprint_padding=0.0,
-                               autostart=False).items():
+                               tracking_tf_tolerance=.5, tracking_stamp_lead=1.,
+                               arrival_xy_tolerance=.1, autostart=False).items():
             self.declare_parameter(key, value)
         self.route = yaml.safe_load(Path(self.get_parameter('route_file').value).read_text())
+        self.return_tree = self.declare_parameter('return_behavior_tree', '').value
+        self.trust_start = self.route.get('start_wall') == 'nearest_right_obstacle'
         if self.route.get('boundary_side') != 'right' or not self.route.get('transitions') or any(
                 item.get('exit') != 'left' or item.get('detect') != 'boundary_corner'
                 for item in self.route['transitions']):
@@ -48,18 +54,10 @@ class TopologicalMission(Node):
         self.tf = Buffer(); self.listener = TransformListener(self.tf, self)
         self.grid = None; self.map_received = 0.; self.traffic = {}
         self.last_tick = None;self.tick_dt = 0.
-        self.pending_replies = set()
-        self.phase = 'idle'; self.message = '等待开始绕圈'; self.run_id = ''
-        self.start_pose = None; self.heading = None; self.corners = []; self.goal_count = 0
-        self.start_structure = None;self.return_structure_match = None
-        self.goal = None; self.sending = None; self.nav_handle = None; self.result = None
-        self.rejected_goals = []
-        self.canceling_invalid_goal = False
-        self.active = False
+        self.clear_navigation_run()
         self.footprint = projected_footprint(get_package_share_directory('tony_slam'))
         self.footprint_padding = self.get_parameter('global_footprint_padding').value
         self.travel_clearance = padded_radius(self.footprint, self.footprint_padding)
-        self.geometry_ready = False
         self.filtered_queue = deque(maxlen=8)
         self.nav = ActionClient(self, NavigateToPose, '/navigate_to_pose')
         self.lifecycle = self.create_client(GetState, '/bt_navigator/get_state')
@@ -70,11 +68,24 @@ class TopologicalMission(Node):
         self.create_subscription(Costmap, '/global_costmap/costmap_raw', self.on_center_costmap, latched())
         self.create_subscription(OccupancyGrid, '/map', self.on_map, latched())
         self.create_subscription(LaserScan, '/scan_slam', self.filtered_queue.append, qos_profile_sensor_data)
+        self.create_subscription(String, '/course/controller_timing', self.on_controller_timing, 1)
         self.create_subscription(String, '/mission/bt_event', self.on_bt_event, 20)
         self.create_subscription(String, '/traffic/state', self.on_traffic, latched())
         self.create_service(Trigger, '/mission/start', self.start)
         self.create_service(Trigger, '/mission/cancel', self.cancel)
-        self.create_timer(.25, self.tick)
+        self.mission_timer = self.create_timer(self.MISSION_PERIOD, self.tick)
+
+    def clear_navigation_run(self):
+        self.pending_replies = set()
+        self.phase = 'idle'; self.message = '等待开始绕圈'; self.run_id = ''
+        self.start_pose = None; self.heading = None; self.corners = []; self.goal_count = 0
+        self.start_structure = self.initial_wall = self.return_structure_match = None
+        self.goal = None; self.sending = None; self.nav_handle = None; self.result = None
+        self.rejected_goals = []
+        self.controller_timing = ''
+        self.canceling_invalid_goal = False
+        self.active = False
+        self.geometry_ready = False
 
     @property
     def navigation_clearance(self):
@@ -97,21 +108,10 @@ class TopologicalMission(Node):
         self.center_costmap = updated
 
     def check_center_goal(self, target):
-        if not self.goal_observed(target):
-            raise ValueError('等待 SLAM 探明目标整车包络内的自由空间')
         if self.center_costmap is None:
             raise ValueError('等待 Nav2 全局车心代价地图')
-        if not self.center_costmap.free(target)[0]:
+        if not self.center_costmap.free(target, allow_unknown=True)[0]:
             raise ValueError(f'车心目标 ({target[0]:.3f}, {target[1]:.3f}) 在全局代价地图中不可通行')
-
-    def goal_observed(self, target):
-        radius = self.navigation_clearance
-        if self.grid is None or radius is None:
-            return False
-        points = [target]
-        if self.center_costmap is not None:
-            points.append(self.center_costmap.centers(target)[0])
-        return self.grid.observed_destinations(points, radius).all()
 
     def remember_rejection(self, target, reason):
         point = tuple(self.center_costmap.centers(target)[0] if self.center_costmap is not None else target)
@@ -125,21 +125,27 @@ class TopologicalMission(Node):
     def nearby_destination(self, nominal):
         """For a fixed semantic destination try its own cell, then immediate neighbors."""
         cm = self.center_costmap
-        if cm is None or self.grid is None or self.navigation_clearance is None:
+        if cm is None:
             return None
+        if cm.free(nominal, allow_unknown=True)[0]:
+            return np.asarray(nominal)
+        if not self.endpoint_invalid(nominal):
+            return None  # No map cell at this location yet.
         offsets = np.array([(1,0),(-1,0),(0,1),(0,-1),(1,1),(1,-1),(-1,1),(-1,-1)])
         neighbors = cm.centers(nominal)[0] + offsets*cm.resolution
         neighbors = neighbors[np.argsort(np.linalg.norm(neighbors-nominal, axis=1), kind='stable')]
-        candidates = np.vstack([nominal, neighbors])
-        valid = self.grid.goal_candidates(candidates, self.navigation_clearance, cm, self.rejected_goals)
-        return candidates[valid][0] if valid.any() else None
+        valid = cm.free(neighbors, excluded=self.rejected_goals)
+        return neighbors[valid][0] if valid.any() else None
 
     def endpoint_invalid(self, target):
-        return (self.grid is not None and self.center_costmap is not None and
-                (not self.goal_observed(target) or not self.center_costmap.free(target)[0]))
+        return self.center_costmap is not None and center_cost(self.center_costmap, target) in (253, 254)
 
     def reselect_outer_goal(self, reason):
-        self.remember_rejection([self.goal['x'], self.goal['y']], reason)
+        if not self.endpoint_invalid([self.goal['x'], self.goal['y']]):
+            self.nav_handle = self.result = None
+            self.fail(f'{reason}；终点未证实禁行，保留原目标并停车')
+            return
+        self.remember_rejection([self.goal['x'], self.goal['y']], '全局终点已变成禁行格')
         self.goal = self.nav_handle = self.result = None
         self.canceling_invalid_goal = False
 
@@ -174,11 +180,19 @@ class TopologicalMission(Node):
             try:
                 position, angle = self.pose()
                 self.start_pose = [*position.tolist(), angle]
-                points=self.grid.map_occupied
-                self.start_structure=points[np.linalg.norm(points-position,axis=1)<1.8].copy()
-                if len(self.start_structure)<10:
-                    raise ValueError('Waiting for an observed start structure')
-                self.heading = angle; self.run_id = uuid.uuid4().hex[:8]
+                self.heading = angle
+                if self.trust_start:
+                    self.refresh_boundary_observations()
+                    try:
+                        self.associate_start_wall()
+                    except ValueError:
+                        pass  # Save START now. Retry the wall association when a right return arrives.
+                else:
+                    points=self.grid.map_occupied
+                    self.start_structure=points[np.linalg.norm(points-position,axis=1)<1.8].copy()
+                    if len(self.start_structure)<10:
+                        raise ValueError('Waiting for an observed start structure')
+                self.run_id = uuid.uuid4().hex[:8]
                 self.pending_replies.clear()
                 self.active = True; self.phase = 'running'; self.message = '沿已观测外边界推进'
                 response.success = True
@@ -214,6 +228,9 @@ class TopologicalMission(Node):
             return self.message + '；等待' + '、'.join(sorted(self.pending_replies))
         return self.message
 
+    def reported_goal(self):
+        return self.goal
+
     def publish(self):
         try:
             p, a = self.pose(); current = [*p.tolist(), a]
@@ -224,7 +241,7 @@ class TopologicalMission(Node):
             run_id=self.run_id, corners_completed=len(self.corners),
             expected_corners=len(self.route['transitions']), learned_nodes=self.corners,
             leg=leg,
-            start=self.start_pose, pose=current, goal=self.goal, goal_count=self.goal_count,
+            start=self.start_pose, pose=current, goal=self.reported_goal(), goal_count=self.goal_count,
             return_structure_match=self.return_structure_match,
             navigation_clearance=self.navigation_clearance, geometry_ready=self.geometry_ready,
             message=self.status_message()))
@@ -264,16 +281,49 @@ class TopologicalMission(Node):
         request.pose.orientation.w = math.cos(self.goal['yaw']/2)
         return request
 
+    def navigate_mapped_corner(self):
+        return False
+
+    def finish_semantic_goal(self, goal):
+        if goal['kind'] == 'return':
+            if not self.trust_start:
+                distances,_ = cKDTree(self.grid.map_occupied).query(self.start_structure)
+                self.return_structure_match = float(np.mean(distances < .18))
+                if self.return_structure_match < .6:
+                    self.fail('Start pose reached, but original local structure is not sufficiently associated.')
+                    return
+            self.active = False
+            self.phase = 'done'
+            self.message = '已按拓扑完成外圈并返回本次观测起点。'
+            self.get_logger().info('MISSION COMPLETE')
+            return
+        if goal['kind'] == 'corner':
+            self.rejected_goals.clear()
+            identity = self.route['transitions'][len(self.corners)]['id']
+            self.heading = goal['yaw']
+            self.corners.append(dict(id=identity, pose=[goal['x'], goal['y'], self.heading]))
+            self.get_logger().info('CONFIRMED ' + identity)
+
     def navigate(self, target, angle, kind):
         self.check_center_goal(target)
+        if not (kind == 'return' and self.return_tree) and np.linalg.norm(np.asarray(target) - self.pose()[0]) <= MIN_SEMANTIC_DISTANCE:
+            self.goal = None
+            if kind == 'advance':
+                self.uncertain('前进候选距车心不超过 10 cm，等待其他目标')
+            else:
+                self.finish_semantic_goal(dict(x=float(target[0]), y=float(target[1]), yaw=angle, kind=kind))
+            return
         self.canceling_invalid_goal = False
+        self.controller_timing = ''
         self.goal = dict(x=float(target[0]), y=float(target[1]), yaw=float(angle), kind=kind)
         request = NavigateToPose.Goal(pose=self.goal_pose())
+        if kind == 'return':
+            request.behavior_tree = self.return_tree
         self.sending = self.nav.send_goal_async(request)
         self.goal_count += 1
         self.geometry_ready = True
         self.phase = 'running'
-        self.message = 'Nav2 正在前往已观测目标'
+        self.message = 'Nav2 正在前往当前语义目标'
         self.get_logger().info('SEMANTIC GOAL '+json.dumps(dict(index=self.goal_count, **self.goal)))
 
     def on_bt_event(self, message):
@@ -309,6 +359,18 @@ class TopologicalMission(Node):
         tf=matrix(transform)
         return (xyz@tf[:3,:3].T+tf[:3,3])[:,:2]
 
+    def refresh_boundary_observations(self):
+        try:
+            points = self.scan_points()
+        except ValueError:
+            points = np.empty((0, 2))
+        self.grid.supplement_scan(points)
+
+    def associate_start_wall(self):
+        self.initial_wall = self.grid.nearest_right_wall(np.asarray(self.start_pose[:2]), self.start_pose[2])
+        wall, self.heading = self.initial_wall
+        self.get_logger().info(f'START RIGHT WALL {wall.first.tolist()}..{wall.second.tolist()} yaw={self.heading:.3f}')
+
     def uncertain(self, error):
         self.geometry_ready = False
         self.phase = 'waiting_geometry'
@@ -332,11 +394,83 @@ class TopologicalMission(Node):
         if self.phase == 'idle' and self.get_parameter('autostart').value and self.ready():
             self.start(Trigger.Request(), Trigger.Response())
         try:
-            self.step()
+            if not self.hold_for_controller_time():
+                self.step()
         except (TransformException, ValueError) as error:
             if self.active:
                 self.uncertain(error)
         self.publish()
+
+    def on_controller_timing(self, message):
+        if self.active and (self.goal is not None or getattr(self, 'direct_future', None)
+                            or getattr(self, 'direct_result', None)):
+            self.controller_timing = message.data
+            if not message.data and self.phase == 'timing_hold':
+                self.phase = 'running'
+                self.message = '控制器时间已恢复，继续跟踪原目标'
+
+    def fresh_navigation_position(self):
+        now = self.get_clock().now()
+        tolerance = self.get_parameter('tracking_tf_tolerance').value
+        odom = self.tf.lookup_transform('odom', 'base_link', Time())
+        world = self.tf.lookup_transform('map', 'odom', Time())
+        stamp = Time.from_msg(odom.header.stamp)
+        for frame, measured, lead in (
+                ('odom', stamp, 0.),
+                ('map', Time.from_msg(world.header.stamp), self.get_parameter('tracking_stamp_lead').value)):
+            age = (now - measured).nanoseconds / 1e9 + lead
+            if not measured.nanoseconds or abs(age) > tolerance:
+                raise ValueError(f'{frame} TF 源数据时间差 {age:.3f} s')
+        pose = self.tf.lookup_transform('map', 'base_link', stamp).transform.translation
+        return np.array([pose.x, pose.y])
+
+    def hold_for_controller_time(self):
+        if not self.active or not self.controller_timing:
+            return False
+        self.phase = 'timing_hold'
+        self.message = '时间异常，停车并保留原目标；' + self.controller_timing
+        # Keep the original action running at zero speed. If it terminates for
+        # another reason while held, never advance the route using stale TF.
+        for send, result in ((self.sending, self.result),
+                             (getattr(self, 'direct_future', None), getattr(self, 'direct_result', None))):
+            if send is not None and send.done():
+                handle = send.result()
+                if handle is None or not handle.accepted:
+                    self.fail(self.message)
+                    return True
+                # Let the normal action handshake finish without evaluating a station or a goal.
+                if send is self.sending:
+                    self.sending, self.nav_handle = None, handle
+                    self.result = result = handle.get_result_async()
+                else:
+                    self.direct_future, self.direct_handle = None, handle
+                    self.direct_result = result = handle.get_result_async()
+            if result is not None and result.done():
+                try:
+                    position = self.fresh_navigation_position()
+                except (TransformException, ValueError) as error:
+                    self.message += f'；等待定位恢复：{error}'
+                    return True
+                self.controller_timing = ''
+                self.phase = 'running'
+                outcome = result.result()
+                if outcome is None or outcome.status != 4:
+                    return False  # Process the actual Nav2 result in step().
+                outer = result is self.result
+                target = [self.goal['x'], self.goal['y']] if outer else self.direct_target
+                if np.linalg.norm(position - target) <= self.get_parameter('arrival_xy_tolerance').value:
+                    return False  # Consume the original success exactly once.
+                if outer:
+                    self.result = self.nav_handle = None
+                    if self.endpoint_invalid(target):
+                        self.reselect_outer_goal('时间恢复后原终点已禁行')
+                    else:
+                        self.navigate(target, self.goal['yaw'], self.goal['kind'])
+                else:
+                    self.direct_result = self.direct_handle = None
+                    self.direct_goal(target, self.direct_yaw)
+                return True
+        return True
 
     def step(self):
         if not self.active:
@@ -354,29 +488,15 @@ class TopologicalMission(Node):
             outcome = self.result.result()
             self.result = self.nav_handle = None
             if self.canceling_invalid_goal or (outcome is not None and outcome.status == 6):
-                self.reselect_outer_goal('目标失效或 Nav2 未能到达'); return
+                self.reselect_outer_goal(f'Nav2 动作结束，状态 {getattr(outcome, "status", None)}'); return
             if outcome is None or outcome.status != 4:
                 self.fail(f"Nav2 未能到达 {self.goal['kind']} 目标，动作状态 {getattr(outcome, 'status', None)}")
                 return
             goal = self.goal
             self.goal = None
-            if goal['kind'] == 'return':
-                distances,_ = cKDTree(self.grid.map_occupied).query(self.start_structure)
-                self.return_structure_match = float(np.mean(distances < .18))
-                if self.return_structure_match < .6:
-                    self.fail('Start pose reached, but original local structure is not sufficiently associated.')
-                    return
-                self.active = False
-                self.phase = 'done'
-                self.message = '已按拓扑完成外圈并返回本次观测起点。'
-                self.get_logger().info('MISSION COMPLETE')
+            self.finish_semantic_goal(goal)
+            if not self.active:
                 return
-            if goal['kind'] == 'corner':
-                self.rejected_goals.clear()
-                identity = self.route['transitions'][len(self.corners)]['id']
-                self.heading = goal['yaw']
-                self.corners.append(dict(id=identity, pose=[goal['x'], goal['y'], self.heading]))
-                self.get_logger().info('CONFIRMED ' + identity)
         if self.sending is not None or self.result is not None:
             if self.nav_handle is not None and self.endpoint_invalid([self.goal['x'], self.goal['y']]):
                 if not self.canceling_invalid_goal:
@@ -386,25 +506,29 @@ class TopologicalMission(Node):
                 self.message = '终点已失效，等待旧导航动作结束后重选'
                 return
             self.phase = 'running'
-            self.message = 'Nav2 正在前往已观测目标'
+            self.message = 'Nav2 正在前往当前语义目标'
             return
         if not self.ready():
             raise ValueError('Waiting for map and navigation readiness')
         if len(self.corners) == len(self.route['transitions']):
-            target = self.nearby_destination(self.start_pose[:2])
+            target = self.start_pose[:2] if self.return_tree else self.nearby_destination(self.start_pose[:2])
             if target is None:
-                raise ValueError('等待起点附近出现已探明且可通行的目标')
+                raise ValueError('等待起点附近出现可通行的替代目标')
             self.navigate(target, self.start_pose[2], 'return')
             return
+        if self.navigate_mapped_corner():
+            return
         position, _ = self.pose()
-        try:
-            points = self.scan_points()
-        except ValueError:
-            points = np.empty((0, 2))
-        self.grid.supplement_scan(points)
+        self.refresh_boundary_observations()
+        initial_wall = None
+        if self.trust_start and not self.corners:
+            if self.initial_wall is None:
+                self.associate_start_wall()
+            initial_wall = self.initial_wall
         geometry = self.grid.boundary(position, self.heading,
             self.get_parameter('preferred_wall_clearance').value, abs(self.navigation_outline[:, 1]).max(),
-            self.center_costmap, goal_radius=self.navigation_clearance, excluded=self.rejected_goals)
+            self.center_costmap, goal_radius=self.navigation_clearance, excluded=self.rejected_goals,
+            initial_wall=initial_wall)
         self.heading = geometry['heading']
         self.navigate(geometry['target'], geometry['yaw'], geometry['kind'])
 

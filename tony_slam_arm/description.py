@@ -1,10 +1,29 @@
 """Build an isolated Mock model without changing the navigation URDF/SRDF."""
 import math
 import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import yaml
 
 
 ARM_JOINTS = ('waist', 'shoulder', 'elbow', 'wrist_angle')
 CONTROL_JOINTS = ARM_JOINTS + ('left_finger',)
+
+
+def add_field_arm_states(semantic, arm):
+    """Expose the field recipe in MoveIt's named arm goals."""
+    for key in ('travel', 'pregrasp_seed', 'lift', 'retract'):
+        state = ET.SubElement(semantic, 'group_state', group='arm', name='course_' + key)
+        for joint, value in zip(ARM_JOINTS, arm[key], strict=True):
+            ET.SubElement(state, 'joint', name=joint, value=str(value))
+
+
+def write_arm_view_params(path, urdf, srdf, kinematics, limits):
+    """Give the main course RViz the same planning geometry as move_group."""
+    if path:
+        params = dict(robot_description=urdf, robot_description_semantic=srdf,
+                      robot_description_kinematics=kinematics, robot_description_planning=limits)
+        Path(path).write_text(yaml.safe_dump({'/**': {'ros__parameters': params}}))
 
 
 def mock_descriptions(urdf_text, srdf_text, initial_positions):

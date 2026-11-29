@@ -1,5 +1,7 @@
 """Online SLAM course with RGB-D workstations, physical pick/place and parking."""
+from ctypes import c_float
 from pathlib import Path
+import xml.etree.ElementTree as ET
 import tempfile,yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -14,14 +16,31 @@ from launch_ros.parameter_descriptions import ParameterValue
 from tony_slam_arm.description import ARM_JOINTS
 from tony_slam_arm.geometry import CollisionModel,chassis_footprint
 from tony_slam_arm.dependencies import course_tf_environment
+from tony_slam_arm.real_course import CAMERA_REMAPS, stack, system_time
 
 
 def setup(context):
     share=Path(get_package_share_directory('tony_slam'))
+    real = IfCondition(LaunchConfiguration('real')).evaluate(context)
+    motion = IfCondition(LaunchConfiguration('enable_motion')).evaluate(context)
+    sim_time = not real
     legacy = IfCondition(LaunchConfiguration('legacy_scene')).evaluate(context)
     keepout = not legacy and IfCondition(LaunchConfiguration('mission')).evaluate(context)
     domain=int(LaunchConfiguration('domain_id').perform(context))
-    if domain not in (205,206):raise ValueError('Full course is isolated to local domains205/206')
+    if real:
+        if legacy or domain != 129:
+            raise ValueError('Real course uses three-obstacle topology and domain 129')
+        if not IfCondition(LaunchConfiguration('managed_child')).evaluate(context) and keepout:
+            return [SetEnvironmentVariable('ROS_DOMAIN_ID', str(domain)),
+                    SetEnvironmentVariable('ROS_LOCALHOST_ONLY', '0'),
+                    Node(package='tony_slam', executable='traffic_session_manager.py',
+                         parameters=[dict(real=True, topology=True, full_course=True, enable_motion=motion,
+                                          gui=IfCondition(LaunchConfiguration('gui')).evaluate(context),
+                                          rviz=IfCondition(LaunchConfiguration('rviz')).evaluate(context),
+                                          map_view=IfCondition(LaunchConfiguration('map_view')).evaluate(context))],
+                         output='screen', sigterm_timeout='18', sigkill_timeout='20')]
+    elif domain not in (205,206):
+        raise ValueError('Full course is isolated to local domains 205/206')
     p=yaml.safe_load((share/'config/nav2_slam.yaml').read_text())
     cfg=yaml.safe_load((share/'config/full_course.yaml').read_text())
     carry = cfg['manipulation']['carry_joints']
@@ -43,14 +62,22 @@ def setup(context):
             cost['bowl_keepout'] = {
                 'plugin': 'nav2_costmap_2d::KeepoutFilter',
                 'filter_info_topic': f'/course/keepout/{name.split("_", 1)[0]}/info'}
+        if legacy:
+            inflation_radius = 0.15 if name == 'global_costmap' else 0.075
+        else:
+            # StaticLayer reads float32 map resolution; the rolling map uses double.
+            # Nav2 rounds radius/resolution up, so use the smaller representation.
+            resolution = cost['resolution']
+            inflation_radius = min(resolution, c_float(resolution).value)
         cost['inflation_layer']={'plugin':'nav2_costmap_2d::InflationLayer',
-            'inflation_radius':0.15 if name=='global_costmap' else 0.075,'cost_scaling_factor':5.}
+            'inflation_radius':inflation_radius,'cost_scaling_factor':5.}
         if name == 'global_costmap' and not legacy:
             # The bowl mask already includes the full measured robot radius. Apply
             # it after expanding the SLAM/scan/inflation costs to avoid counting it twice.
             cost.setdefault('filters', []).insert(0, 'envelope_clearance')
             cost['envelope_clearance'] = {
-                'plugin': 'tony_slam::EnvelopeClearanceLayer'}
+                'plugin': 'tony_slam::EnvelopeClearanceLayer',
+                'expand_into_unknown': real and p['planner_server']['ros__parameters']['GridBased']['allow_unknown']}
         cost['depth_layer']={'plugin':'nav2_costmap_2d::VoxelLayer','enabled':True,'publish_voxel_map':True,
             'origin_z':0.,'z_resolution':.05,'z_voxels':16,'max_obstacle_height':.8,'mark_threshold':0,
             'observation_sources':'depth_mark depth_clear',
@@ -60,7 +87,8 @@ def setup(context):
             'depth_clear':{'topic':'/course/depth/obstacles','data_type':'PointCloud2',
                 'marking':False,'clearing':True,'min_obstacle_height':-10.,'max_obstacle_height':10.,
                 'raytrace_min_range':.05,'raytrace_max_range':3.5}}
-    p['planner_server']['ros__parameters']['GridBased']['allow_unknown']=False
+    if not real:
+        p['planner_server']['ros__parameters']['GridBased']['allow_unknown'] = False
     if not legacy:
         p['planner_server']['ros__parameters']['GridBased'].update(
             plugin='tony_slam/StrictSmac2D', tolerance=0.0)
@@ -70,12 +98,32 @@ def setup(context):
             share/'config/field/station_navigation.xml')
         controller = p['controller_server']['ros__parameters']
         controller['progress_checker'] = {'plugin':'tony_slam::CourseProgressChecker'}
+        controller['goal_checker_plugins'].append('return_goal_checker')
+        controller['return_goal_checker'] = dict(controller['general_goal_checker'],
+            plugin='nav2_controller::SimpleGoalChecker', stateful=False, yaw_goal_tolerance=0.01745329252)
         controller['general_goal_checker'] = {'plugin':'nav2_controller::PositionGoalChecker',
                                               'xy_goal_tolerance':controller['general_goal_checker']['xy_goal_tolerance']}
         controller['failure_tolerance'] = 0.0
     follow=p['controller_server']['ros__parameters']['FollowPath'];follow['desired_linear_vel']=.12;follow['approach_velocity_scaling_dist']=.25
     p['velocity_smoother']['ros__parameters']['max_velocity']=[.12,0.,.45]
-    root=Path(tempfile.mkdtemp(prefix='tony_full_course_'));nav=root/'nav2.yaml';nav.write_text(yaml.safe_dump(p))
+    root=Path(tempfile.mkdtemp(prefix='tony_full_course_'));nav=root/'nav2.yaml'
+    if real:
+        system_time(p)
+        slam = yaml.safe_load((share/'config/slam_toolbox.yaml').read_text())['slam_toolbox']['ros__parameters']
+        follow.update(plugin='tony_slam::TimeCheckedRPP', slam_transform_stamp_lead=slam['transform_timeout'])
+        bt = ET.parse(share/'config/field/station_navigation.xml')
+        bt.find('.//CoursePathStillFree').set('allow_unknown', str(
+            p['planner_server']['ros__parameters']['GridBased']['allow_unknown']).lower())
+        bt.find('.//CourseFollowPath').set('latest_goal_tf', 'true')
+        real_bt = root/'station_navigation.xml'
+        bt.write(real_bt, encoding='unicode')
+        p['bt_navigator']['ros__parameters']['default_nav_to_pose_bt_xml'] = str(real_bt)
+    return_bt = root/'return_to_start.xml'
+    if not legacy:
+        tree = ET.parse(p['bt_navigator']['ros__parameters']['default_nav_to_pose_bt_xml'])
+        tree.find('.//CourseFollowPath').set('goal_checker_id', 'return_goal_checker')
+        tree.write(return_bt, encoding='unicode')
+    nav.write_text(yaml.safe_dump(p))
     rviz=yaml.safe_load((share/'rviz/traffic_test.rviz').read_text())
     # This entry has one task owner. Manual point navigation remains available
     # through slam_navigation.launch.py, rather than submitting competing goals.
@@ -85,18 +133,35 @@ def setup(context):
         if panel['Class']!='nav2_rviz_plugins/Navigation 2']
     displays=rviz['Visualization Manager']['Displays']
     for display in displays:
-        if display.get('Name')=='Front Camera':display['Topic']['Value']='/course/perception/image'
+        if display.get('Name')=='Front Camera':display['Topic']['Value']='/perception/markers/image' if real else '/course/perception/image'
         if display.get('Name')=='Projected robot footprint':display['Topic']['Value']='/course/footprint_stamped'
     displays.append({'Class':'rviz_default_plugins/PointCloud2','Name':'RGB-D low obstacles',
         'Enabled':False,'Style':'Points','Size (Pixels)':2,'Color Transformer':'AxisColor',
         'Topic':{'Value':'/course/depth/obstacles','Reliability Policy':'Reliable','Durability Policy':'Volatile','Depth':2}})
     if not legacy:
+        arm_view = yaml.safe_load((share/'rviz/arm_moveit.rviz').read_text())
+        planning_display = next(d for d in arm_view['Visualization Manager']['Displays']
+                                if d['Class'] == 'moveit_rviz_plugin/MotionPlanning')
+        if real:
+            planning_display['Class'] = 'tony_slam/CourseMotionPlanning'
+        scaling = cfg['manipulation']['velocity_scaling']
+        planning_display.update(Velocity_Scaling_Factor=scaling, Acceleration_Scaling_Factor=scaling)
+        displays.append(planning_display)
+        rviz['Visualization Manager']['Tools'].append({'Class': 'rviz_default_plugins/Interact'})
+        if real and motion:
+            rviz['Panels'].append({'Class': 'tony_slam/ArmDirectSlider', 'Name': '机械臂调试'})
+        displays.append({'Class': 'rviz_default_plugins/Image', 'Name': 'Station square',
+                         'Enabled': False, 'Topic': {'Value': '/course/perception/image',
+                                                      'Reliability Policy': 'Best Effort'}})
         displays.append({'Class': 'rviz_default_plugins/Image', 'Name': 'Pickup Camera',
                          'Enabled': True, 'Topic': {'Value': '/course/grasp/image',
                                                      'Reliability Policy': 'Best Effort'}})
         displays.append({'Class':'rviz_default_plugins/MarkerArray','Name':'Field targets',
                          'Enabled':True,'Topic':{'Value':'/course/field_targets',
                                                  'Durability Policy':'Transient Local'}})
+    if real:
+        rviz['Visualization Manager']['Tools'] = [t for t in rviz['Visualization Manager']['Tools']
+                                                   if not t['Class'].startswith('tony_slam/')]
     if keepout:
         displays.append({'Class': 'rviz_default_plugins/Map', 'Name': 'Global Bowl Keepout',
                          'Enabled': True, 'Alpha': .45, 'Color Scheme': 'costmap',
@@ -111,6 +176,9 @@ def setup(context):
                    'gazebo_master_uri','scene_scale_x','scene_scale_y','robot_x','robot_y','robot_yaw')}
     gazebo_args.update(dynamic='true', enable_imu='true', show_collisions='false', staged_arm_startup='true',
                        arm_execution=LaunchConfiguration('arm_execution'))
+    arm_view_params = str(root/'arm_view.yaml') if not legacy and IfCondition(
+        LaunchConfiguration('rviz')).evaluate(context) else ''
+    args['arm_view_params'] = gazebo_args['arm_view_params'] = arm_view_params
     gazebo = IncludeLaunchDescription(PythonLaunchDescriptionSource(str(share/'launch/gazebo_course.launch.py')),
                                       launch_arguments=gazebo_args.items())
     initial_tolerances = yaml.safe_load((share/'config/moveit/gazebo_pick_controllers.yaml').read_text())[
@@ -123,19 +191,29 @@ def setup(context):
                                    'GAZEBO_IP':'127.0.0.1', 'ROS_LOCALHOST_ONLY':'0',
                                    'FASTRTPS_DEFAULT_PROFILES_FILE':str(share/'config/field/startup_udp.xml')},
                    output='screen')
-    args['start_gazebo'] = 'false'
+    args.update(start_gazebo='false', real=str(real).lower(), enable_motion=str(motion).lower())
+    if real:
+        args['traffic_test'] = 'false'
     course_nodes = [
         IncludeLaunchDescription(PythonLaunchDescriptionSource(str(share/'launch/slam_navigation.launch.py')),launch_arguments=args.items()),
         Node(package='tony_slam',executable='course_rgbd.py',
-             parameters=[{'use_sim_time':True,'field_task':not legacy}],output='screen'),
+             parameters=[{'use_sim_time':sim_time,'field_task':not legacy,'real':real}],
+             remappings=CAMERA_REMAPS if real else [],output='screen'),
         Node(package='tony_slam',executable='course_manipulation.py',
-             parameters=[{'use_sim_time':True,'field_task':not legacy,'visual_grasp':keepout}],output='screen'),
+             parameters=[{'use_sim_time':sim_time,'field_task':not legacy,'visual_grasp':keepout,
+                          'real':real,'enable_motion':motion if real else True}],output='screen'),
         *([Node(package='tony_slam',executable='course_gimbal.py',
-                parameters=[{'use_sim_time':True}],output='screen')] if not legacy else []),
+                parameters=[{'use_sim_time':sim_time,'real':real,'enable_motion':motion if real else True}],
+                remappings=CAMERA_REMAPS if real else [],output='screen')] if not legacy else []),
         Node(package='tony_slam',executable='full_course_mission.py',condition=IfCondition(LaunchConfiguration('mission')),parameters=[str(share/'config/topological_control.yaml'),
             {'route_file':str(share/'config'/('topological_route.yaml' if legacy else 'field_topological_route.yaml')),
+             'tracking_tf_tolerance':p['local_costmap']['local_costmap']['ros__parameters']['transform_tolerance'],
+             'tracking_stamp_lead':slam['transform_timeout'] if real else 0.,
+             'return_behavior_tree':str(return_bt) if not legacy else '',
+             'arrival_xy_tolerance':p['controller_server']['ros__parameters']['general_goal_checker']['xy_goal_tolerance'],
              'global_footprint_padding':p['global_costmap']['global_costmap']['ros__parameters']['footprint_padding'],
-             'autostart':ParameterValue(LaunchConfiguration('autostart'),value_type=bool),'use_sim_time':True}],output='screen'),
+             'autostart':False if real else ParameterValue(LaunchConfiguration('autostart'),value_type=bool),
+             'use_sim_time':sim_time,'real':real,'enable_motion':motion if real else True}],output='screen'),
         *([Node(package='tony_slam',executable='course_event_scheduler.py',parameters=[{'use_sim_time':True,
             'events_file':str(share/'config/course_events.yaml'),'world_file':str(share/'gazebo/course_world.sdf'),
             'scene_scale_x':ParameterValue(LaunchConfiguration('scene_scale_x'),value_type=float),
@@ -149,14 +227,19 @@ def setup(context):
             raise RuntimeError(f'Course startup failed (controller setup exit {event.returncode}); see startup log')
         return course_nodes
 
-    return [*[SetEnvironmentVariable(k,v) for k,v in course_tf_environment().items()],
+    tf_environment = [SetEnvironmentVariable(k, v) for k, v in course_tf_environment().items()]
+    if real:
+        return [*tf_environment, SetEnvironmentVariable('ROS_DOMAIN_ID','129'), SetEnvironmentVariable('ROS_LOCALHOST_ONLY','0'),
+                *stack(share, motion, arm_view_params), *course_nodes]
+    return [*tf_environment,
             SetEnvironmentVariable('ROS_DOMAIN_ID',str(domain)),SetEnvironmentVariable('ROS_LOCALHOST_ONLY','1'),
             RegisterEventHandler(OnProcessExit(target_action=startup, on_exit=controllers_started)),
             gazebo, startup]
 
 
 def generate_launch_description():
-    defaults=dict(gui='true',rviz='true',map_view='true',autostart='false',events='true',domain_id='205',
+    defaults=dict(real='false',enable_motion='false',gui='true',rviz='true',map_view='true',autostart='false',events='true',domain_id='205',
         scene_scale_x='1.0',scene_scale_y='1.0',mission='true',robot_x='',robot_y='',robot_yaw='',
-        legacy_scene='false',arm_execution='sparse_jtc',gazebo_master_uri='http://127.0.0.1:11387')
+        legacy_scene='false',arm_execution='sparse_jtc',gazebo_master_uri='http://127.0.0.1:11387',
+        managed_child='false')
     return LaunchDescription([*[DeclareLaunchArgument(k,default_value=v) for k,v in defaults.items()],OpaqueFunction(function=setup)])

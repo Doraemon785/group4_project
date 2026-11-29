@@ -1,0 +1,5 @@
+<library path="tony_course_motion_planning">
+  <class name="tony_slam/CourseMotionPlanning" type="tony_slam::CourseMotionPlanningDisplay" base_class_type="rviz_common::Display">
+    <description>MoveIt planning with the measured robot pose for the current start selection.</description>
+  </class>
+</library>

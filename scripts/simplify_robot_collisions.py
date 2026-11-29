@@ -135,6 +135,7 @@ def simplify(workspace):
     add_collision(link, 'lower_support_envelope', 'cylinder', {
         'radius': f'{lower_radius:.12g}', 'length': f'{cut-zmin:.12g}'}, (0., 0., (zmin+cut)/2))
     lo, hi = upper.min(0)-padding, upper.max(0)+padding
+    hi[0] += 0.003  # Extend only the arm-facing face of the tower.
     lo[2], hi[2] = cut, roof_bottom+padding
     add_collision(link, 'upper_support_envelope', 'box', {
         'size': ' '.join(f'{v:.12g}' for v in hi-lo)}, (lo+hi)/2)

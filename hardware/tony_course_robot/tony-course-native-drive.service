@@ -1,0 +1,12 @@
+[Unit]
+Description=Create 3 native velocity output and measured pickup turn
+PartOf=tony-course-create3.service
+
+[Service]
+Environment=ROS_DOMAIN_ID=29
+Environment=ROS_LOCALHOST_ONLY=0
+ExecStart=/bin/bash -c 'source /opt/ros/humble/setup.bash && source ~/ros2_ws/install/setup.bash && exec /usr/bin/python3 ~/tony_course_real/course_native_drive.py'
+Restart=on-failure
+
+[Install]
+WantedBy=tony-course-create3.service

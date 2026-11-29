@@ -37,7 +37,7 @@ class TrafficPolicyTests(unittest.TestCase):
         from threading import RLock
         from types import SimpleNamespace
         from tony_slam_traffic.supervisor import TrafficSupervisor
-        node = SimpleNamespace(get_clock=Mock(), lock=RLock(), policy=TrafficPolicy(), last_scan=0.,
+        node = SimpleNamespace(get_clock=Mock(), lock=RLock(), policy=TrafficPolicy(), last_scan=0., signals_enabled=True,
                                get_parameter=lambda _: SimpleNamespace(value=1.2))
         node.get_clock.return_value.now.return_value.nanoseconds = 2_000_000_000
         state = TrafficSupervisor.state(node)

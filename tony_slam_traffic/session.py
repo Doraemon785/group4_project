@@ -2,6 +2,7 @@
 import json
 import fcntl
 import hashlib
+import math
 import os
 from pathlib import Path
 import signal
@@ -16,6 +17,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.executors import ExternalShutdownException
+from action_msgs.srv import CancelGoal
 from lifecycle_msgs.srv import GetState
 from nav_msgs.msg import OccupancyGrid
 from rosgraph_msgs.msg import Clock
@@ -23,10 +25,13 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from .common import latched, publish_json, stamp_seconds
 
+STARTUP_TIMEOUT = 'Startup timed out; inspect generation log, then retry full reset.'
+
 
 class TrafficSessionManager(Node):
     def __init__(self):
         super().__init__('traffic_session_manager')
+        self.real = self.declare_parameter('real', False).value
         self.arguments = {}
         for name, default in [('gui', True), ('rviz', True), ('initial_stop', False),
                               ('gazebo_master_uri', 'http://127.0.0.1:11370')]:
@@ -52,12 +57,21 @@ class TrafficSessionManager(Node):
             self.arguments['legacy_scene'] = str(self.declare_parameter('legacy_scene', False).value).lower()
         elif self.topology:
             self.arguments['legacy_scene'] = str(self.declare_parameter('legacy_scene', False).value).lower()
+        if self.real:
+            if self.stack_launch != 'full_course.launch.py':
+                raise ValueError('Physical session requires the full course')
+            self.arguments.pop('gazebo_master_uri')
+            self.arguments.update(real='true', managed_child='true', autostart='false',
+                                  enable_motion=str(self.declare_parameter('enable_motion', False).value).lower(),
+                                  map_view=str(self.declare_parameter('map_view', True).value).lower())
         self.required_topics = ['clock', 'map', 'traffic']
+        if self.real:
+            self.required_topics.remove('clock')
         if self.topology:
             self.required_topics.append('mission')
             if self.arguments['legacy_scene'] == 'true':
                 self.required_topics.append('scenario')
-        key = (os.environ.get('ROS_DOMAIN_ID', '0') + self.arguments['gazebo_master_uri']).encode()
+        key = (os.environ.get('ROS_DOMAIN_ID', '0') + self.arguments.get('gazebo_master_uri', ':real')).encode()
         self.owner_lock = open('/tmp/tony_traffic_owner_' + hashlib.sha256(key).hexdigest()[:16] + '.lock', 'a')
         try:
             fcntl.flock(self.owner_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -84,7 +98,14 @@ class TrafficSessionManager(Node):
         self.root.mkdir(parents=True)
         self.publisher = self.create_publisher(String, '/traffic/test/session', latched())
         self.create_service(Trigger, '/traffic/test/reset', self.reset)
-        self.create_subscription(Clock, '/clock', self.on_clock, qos_profile_sensor_data)
+        self.prepare_reset = self.create_client(Trigger, '/mission/prepare_reset') if self.real else None
+        if self.real:
+            # The physical JTC outlives the workstation course, including RViz
+            # trajectories which the mission node may not own.
+            self.cancel_arm = self.create_client(
+                CancelGoal, '/px100/arm_controller/follow_joint_trajectory/_action/cancel_goal')
+        if not self.real:
+            self.create_subscription(Clock, '/clock', self.on_clock, qos_profile_sensor_data)
         self.create_subscription(OccupancyGrid, '/map', self.on_map, latched())
         self.create_subscription(String, '/traffic/state', self.on_traffic, latched())
         if self.topology:
@@ -113,20 +134,36 @@ class TrafficSessionManager(Node):
 
     def reset(self, request, response):
         with self.lock:
-            if self.restart.is_set() or self.phase == 'stopping':
-                response.success = False
-                response.message = 'A full reset is already in progress.'
-            else:
-                self.phase = 'stopping'
-                self.restart.set()
-                response.success = True
-                response.message = 'Full reset scheduled; both RViz windows will reopen.'
-        return response
+            response.success = True
+            if self.restart.is_set():
+                response.message = '正在复位，已合并重复请求。'
+                return response
+            self.phase = 'stopping'
+            self.restart.set()
+            if self.real:
+                for client, req in ((self.prepare_reset, Trigger.Request()),
+                                    (self.cancel_arm, CancelGoal.Request())):
+                    if client.service_is_ready():
+                        try:
+                            # Only the request is needed. A missing response from
+                            # a dying node must not leave a pending future.
+                            client.remove_pending_request(client.call_async(req))
+                        except Exception as error:
+                            self.get_logger().warning(f'{client.srv_name}: {error}')
+            response.message = '整套课程正在复位，已打开的 RViz 将重新加载。'
+            return response
 
     def on_mission(self, message):
         with self.lock:
             if json.loads(message.data).get('ready'):
                 self.observed['mission'] = time.monotonic()
+            elif self.real:
+                self.observed.pop('mission', None)
+
+    def report_ready(self):
+        self.phase = 'ready'
+        self.error = ''
+        self.get_logger().info(f'Test generation {self.generation} ready; log: {self.log_path}')
 
     def on_scenario(self, message):
         with self.lock:
@@ -135,7 +172,18 @@ class TrafficSessionManager(Node):
     def tick(self):
         with self.lock:
             now = time.monotonic()
-            if self.phase in ('starting', 'ready'):
+            if self.real:
+                # The course's readiness already includes SLAM, the live footprint,
+                # traffic and active Nav2. A duplicate lifecycle query can wait for
+                # a service endpoint from the previous generation indefinitely.
+                startup_timeout = self.phase == 'error' and self.error == STARTUP_TIMEOUT
+                if self.phase == 'starting' or startup_timeout:
+                    if now - self.observed.get('mission', -math.inf) < 3.:
+                        self.report_ready()
+                    elif not startup_timeout and now - self.start_time > 90.:
+                        self.phase = 'error'
+                        self.error = STARTUP_TIMEOUT
+            elif self.phase in ('starting', 'ready'):
                 if self.lifecycle_future is not None and self.lifecycle_future.done():
                     try:
                         self.lifecycle_ready = self.lifecycle_future.result().current_state.id == 3
@@ -149,12 +197,11 @@ class TrafficSessionManager(Node):
                 sensors = bool(self.traffic)
                 map_current = self.clock_value is not None and self.map_stamp is not None and self.map_stamp <= self.clock_value + .5
                 if self.phase == 'starting' and fresh and sensors and map_current and self.lifecycle_ready:
-                    self.phase = 'ready'
-                    self.get_logger().info(f'Test generation {self.generation} ready; log: {self.log_path}')
+                    self.report_ready()
                 elif self.phase == 'starting' and now - self.start_time > 90.:
                     self.phase = 'error'
-                    self.error = 'Startup timed out; inspect generation log, then retry full reset.'
-            publish_json(self.publisher, dict(phase=self.phase, generation=self.generation,
+                    self.error = STARTUP_TIMEOUT
+            publish_json(self.publisher, dict(phase=self.phase, generation=self.generation, real=self.real,
                          stack_pid=self.process.pid if self.process else None,
                          log_path=self.log_path, error=self.error))
 
@@ -195,14 +242,15 @@ class TrafficSessionManager(Node):
 
     def start_stack(self):
         with self.lock:
-            master = urlparse(self.arguments['gazebo_master_uri'])
-            try:
-                with socket.create_connection((master.hostname, master.port or 11345), timeout=.3):
+            if not self.real:
+                master = urlparse(self.arguments['gazebo_master_uri'])
+                try:
+                    with socket.create_connection((master.hostname, master.port or 11345), timeout=.3):
+                        pass
+                except OSError:
                     pass
-            except OSError:
-                pass
-            else:
-                raise RuntimeError('Gazebo master port is already occupied; refusing to attach to another scene.')
+                else:
+                    raise RuntimeError('Gazebo master port is already occupied; refusing to attach to another scene.')
             self.generation += 1
             self.phase = 'starting'
             self.error = ''
@@ -215,13 +263,15 @@ class TrafficSessionManager(Node):
             self.next_lifecycle = 0.
             self.start_time = time.monotonic()
             self.log_path = str(self.root / f'generation-{self.generation:04d}.log')
-            self.server_exit_file = self.root / f'generation-{self.generation:04d}.gzserver-exit'
+            self.server_exit_file = None if self.real else self.root / f'generation-{self.generation:04d}.gzserver-exit'
             command = ['ros2', 'launch', 'tony_slam', self.stack_launch]
             command += [f'{key}:={value}' for key, value in self.arguments.items()]
+            env = dict(os.environ)
+            if self.server_exit_file is not None:
+                env['TONY_GAZEBO_EXIT_FILE'] = str(self.server_exit_file)
             with open(self.log_path, 'w') as log:
                 self.process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
-                                                start_new_session=True, env=dict(os.environ,
-                                                    TONY_GAZEBO_EXIT_FILE=str(self.server_exit_file)))
+                                                start_new_session=True, env=env)
             (self.root / f'generation-{self.generation:04d}.json').write_text(json.dumps(
                 dict(command=command, stack_pid=self.process.pid,
                      ros_domain_id=os.environ.get('ROS_DOMAIN_ID', '0'), log_path=self.log_path), indent=2))
@@ -239,8 +289,9 @@ class TrafficSessionManager(Node):
                         self.stop_stack()
                         if self.quit.is_set():
                             break
-                        self.restart.clear()
-                        self.start_stack()
+                        with self.lock:
+                            self.restart.clear()
+                            self.start_stack()
                     elif self.phase != 'error' and self.server_exit_file and self.server_exit_file.exists():
                         with self.lock:
                             self.error = self.server_exit_file.read_text()

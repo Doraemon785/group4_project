@@ -19,8 +19,9 @@ def call(client,req,timeout=8):
 n.call=call
 r=n.set_direct(SetBool.Request(data=True),SetBool.Response());assert r.success and state['controller']=='inactive' and n.mode=='direct'
 r=n.set_direct(SetBool.Request(data=False),SetBool.Response());assert r.success and state['controller']=='active' and n.mode=='moveit'
-r=n.refresh(Trigger.Request(),Trigger.Response());assert r.success and state['restarts']==1 and state['writes']==[(x,'Torque_Enable',1) for x in ('shoulder','elbow','wrist_angle')]
+r=n.refresh(Trigger.Request(),Trigger.Response());assert r.success and state['restarts']==1 and state['writes']==[(x,'Torque_Enable',1) for x in ('shoulder','elbow','wrist_angle','gripper')]
+r=n.refresh(Trigger.Request(),Trigger.Response());assert r.success and len(state['writes'])==4
 regs['shoulder']['Torque_Enable']=0;regs['shoulder']['Goal_Position']=2010
-r=n.refresh(Trigger.Request(),Trigger.Response());assert not r.success and state['restarts']==1
+r=n.refresh(Trigger.Request(),Trigger.Response());assert not r.success and state['restarts']==2
 print('passed: controller mode switching, refresh and torque restoration, mismatch prevents writes')
 n.destroy_node();rclpy.shutdown()

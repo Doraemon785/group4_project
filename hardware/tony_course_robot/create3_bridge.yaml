@@ -1,0 +1,35 @@
+name: course_create3_bridge
+from_domain: 29
+to_domain: 129
+topics:
+  /odom:
+    type: nav_msgs/msg/Odometry
+    remap: /course/hardware/odom
+    qos: {reliability: best_effort, depth: 10}
+  /tf:
+    type: tf2_msgs/msg/TFMessage
+  /tf_static:
+    type: tf2_msgs/msg/TFMessage
+    qos: {durability: transient_local, reliability: reliable}
+  /joint_states:
+    type: sensor_msgs/msg/JointState
+    remap: /course/hardware/base_joints
+  /imu:
+    type: sensor_msgs/msg/Imu
+    remap: /imu/data
+  /hazard_detection:
+    type: irobot_create_msgs/msg/HazardDetectionVector
+  /course/hardware/cmd_vel:
+    from_domain: 129
+    to_domain: 29
+    type: geometry_msgs/msg/Twist
+    remap: /course/native_drive_cmd
+    qos: {reliability: reliable, depth: 1}
+  /course/native_turn_request:
+    from_domain: 129
+    to_domain: 29
+    type: std_msgs/msg/String
+    qos: {reliability: reliable, depth: 1}
+  /course/native_turn_result:
+    type: std_msgs/msg/String
+    qos: {reliability: reliable, depth: 1}
