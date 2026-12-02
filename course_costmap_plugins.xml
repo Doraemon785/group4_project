@@ -2,4 +2,7 @@
   <class type="tony_slam::EnvelopeClearanceLayer" base_class_type="nav2_costmap_2d::Layer">
     <description>Exclude the inflated obstacle region and the full live footprint radius from center paths.</description>
   </class>
+  <class type="tony_slam::ScopedObstacleLayer" base_class_type="nav2_costmap_2d::Layer">
+    <description>Nav2 laser obstacles with a robot-centred global overlay limit.</description>
+  </class>
 </library>

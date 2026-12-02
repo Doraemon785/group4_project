@@ -14,4 +14,11 @@ def native_gui_environment(source=None):
     for key in ['XDG_DATA_DIRS','XDG_CONFIG_DIRS']:
         if key+'_VSCODE_SNAP_ORIG' in original:
             result[key]=original[key+'_VSCODE_SNAP_ORIG']
+    if 'SNAP' in original:
+        # Native Qt loads the host GNOME schemas and GTK input modules.
+        for key in ('GSETTINGS_SCHEMA_DIR', 'GTK_IM_MODULE_FILE'):
+            if key+'_VSCODE_SNAP_ORIG' in original:
+                result[key] = original[key+'_VSCODE_SNAP_ORIG']
+            elif any(part in result.get(key, '').split('/') for part in ('snap', 'snapd')):
+                result.pop(key, None)
     return result

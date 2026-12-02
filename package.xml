@@ -40,6 +40,9 @@
   <exec_depend>rviz2</exec_depend>
   <exec_depend>rclpy</exec_depend>
   <exec_depend>nav2_bringup</exec_depend>
+  <exec_depend>nav2_amcl</exec_depend>
+  <exec_depend>nav2_lifecycle_manager</exec_depend>
+  <exec_depend>nav2_map_server</exec_depend>
   <depend>nav2_costmap_2d</depend>
   <depend>libopencv-dev</depend>
   <depend>nav2_core</depend>
@@ -64,6 +67,7 @@
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-scipy</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>nav2_common</exec_depend>
   <exec_depend>visualization_msgs</exec_depend>
   <depend>moveit_ros_move_group</depend>
   <depend>tf2_eigen</depend>

@@ -1,11 +1,38 @@
 import time
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
-from std_srvs.srv import Trigger
+from lifecycle_msgs.srv import GetState
+from std_srvs.srv import Empty, Trigger
 
 from tony_slam_traffic.session import STARTUP_TIMEOUT, TrafficSessionManager
+
+
+def test_reset_localization_waits_for_active_amcl_then_requests_one_stationary_update():
+    def client(result):
+        return Mock(**{'call_async.return_value.done.return_value': True,
+                       'call_async.return_value.result.return_value': result})
+
+    node = SimpleNamespace(map_stamp=None, localization_future=None, generation=2, get_logger=Mock(),
+                           amcl_state=client(SimpleNamespace(current_state=SimpleNamespace(id=2))),
+                           amcl_initialize=client(Empty.Response()), amcl_update=client(Empty.Response()))
+    node.localization_steps = ((node.amcl_state, GetState.Request()),
+                               (node.amcl_initialize, Empty.Request()), (node.amcl_update, Empty.Request()))
+    advance = lambda: TrafficSessionManager.advance_reset_localization(node)
+    advance()
+    node.amcl_state.call_async.assert_not_called()
+    node.map_stamp = 1.
+    advance()
+    advance()
+    node.amcl_initialize.call_async.assert_not_called()
+    node.amcl_state.call_async.return_value.result.return_value.current_state.id = 3
+    for _ in range(7):
+        advance()
+    node.amcl_initialize.call_async.assert_called_once()
+    node.amcl_update.call_async.assert_called_once()
+    assert not node.localization_steps
 
 
 def test_real_session_reset_replaces_stack_even_without_mission_acknowledgement():
@@ -67,5 +94,24 @@ def test_real_session_reset_replaces_stack_even_without_mission_acknowledgement(
         manager.close()
         executor.shutdown()
         peer.destroy_node()
+        manager.destroy_node()
+        rclpy.shutdown()
+
+
+
+def test_real_generations_keep_configured_start_and_request_stationary_scan():
+    rclpy.init(args=['--ros-args', '-p', 'real:=true', '-p', 'topology:=true', '-p', 'full_course:=true'])
+    with patch.object(TrafficSessionManager, 'run'):
+        manager = TrafficSessionManager()
+    try:
+        with patch('tony_slam_traffic.session.subprocess.Popen', return_value=Mock(pid=12345)):
+            for _ in range(2):
+                manager.start_stack()
+                assert [client for client, _ in manager.localization_steps] == [
+                    manager.amcl_state, manager.amcl_update]
+                assert manager.arguments['autostart'] == 'false'
+    finally:
+        manager.process = None
+        manager.close()
         manager.destroy_node()
         rclpy.shutdown()

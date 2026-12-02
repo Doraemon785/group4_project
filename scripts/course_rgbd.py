@@ -25,8 +25,15 @@ class RGBD(Node):
         share=Path(get_package_share_directory('tony_slam'))
         self.cfg=yaml.safe_load((share/'config/full_course.yaml').read_text())['perception']
         self.real = self.declare_parameter('real', False).value
+        self.surveyed_field = self.declare_parameter('surveyed_field', self.real).value
         self.field_cfg = (yaml.safe_load((share/'config/field_task.yaml').read_text())
                           if self.declare_parameter('field_task', False).value else None)
+        if self.field_cfg:
+            self.tape_side = (yaml.safe_load((share/'config/field/real_scene.yaml').read_text())['pickup']['tape_side']
+                              if self.surveyed_field and not self.real else
+                              self.field_cfg['tape']['real_side' if self.real else 'sim_side'])
+            tape = self.field_cfg['tape']
+            self.tape_side_bounds = (tape['real_min_side'], tape['real_max_side']) if self.real else None
         self.tf=Buffer();self.listener=TransformListener(self.tf,self);self.bridge=CvBridge();self.info=None;self.rgb=None;self.joints={};self.joint_time=0.;self.payload=None
         self.model=CollisionModel(share, moving_gimbal=bool(self.field_cfg));self.seq=0;self.last=0.;self.images=deque(maxlen=12);self.depths=deque(maxlen=8)
         self.cloud=self.create_publisher(PointCloud2,'/course/depth/obstacles',5)
@@ -129,7 +136,7 @@ class RGBD(Node):
         gray = cv2.cvtColor(rgb, cv2.COLOR_BGR2GRAY)
         intrinsics = np.asarray(self.info.k).reshape(3, 3)
         distortion = np.asarray(self.info.d)
-        marker = marker_pose(gray, intrinsics, distortion, cfg['marker']['black_side'],
+        marker = marker_pose(gray, intrinsics, distortion, cfg['marker']['real_black_side' if self.surveyed_field else 'black_side'],
                              optical_to_base, depth=depth)
         objects = {}
         if marker is not None:
@@ -139,8 +146,8 @@ class RGBD(Node):
             objects['workpiece'] = {
                 'position': (base_to_odom[:3, :3] @ center + base_to_odom[:3, 3]).tolist(),
                 'yaw': float(np.arctan2(direction[1], direction[0]))}
-        side = cfg['tape']['real_side' if self.real else 'sim_side']
-        squares = floor_squares(gray, depth, intrinsics, distortion, optical_to_base, side)
+        squares = floor_squares(gray, depth, intrinsics, distortion, optical_to_base, self.tape_side,
+                                strict=True, side_bounds=self.tape_side_bounds)
         tape = squares[0][0] if squares else None
         if squares:
             objects['tapes'] = []

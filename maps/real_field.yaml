@@ -1,0 +1,8 @@
+image: real_field.pgm
+mode: trinary
+resolution: 0.04
+origin: [-2.3, -9.76, 0]
+negate: 0
+occupied_thresh: 0.65
+# A trinary PGM stores unknown at 205 (occupancy 50/255). Keep it unknown on reload.
+free_thresh: 0.19

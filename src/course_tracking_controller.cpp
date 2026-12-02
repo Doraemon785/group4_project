@@ -17,7 +17,7 @@ public:
     RegulatedPurePursuitController::configure(parent, name, std::move(tf), std::move(costmap));
     auto node = parent.lock();
     timing_ = node->create_publisher<std_msgs::msg::String>("/course/controller_timing", 1);
-    const auto key = name + ".slam_transform_stamp_lead";
+    const auto key = name + ".localization_tf_stamp_lead";
     if (!node->has_parameter(key)) {node->declare_parameter(key, 0.0);}
     stamp_lead_ = node->get_parameter(key).as_double();
   }

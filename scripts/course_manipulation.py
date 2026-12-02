@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """MoveIt/GripperCommand task adapter. Targets come from RGB-D, never Gazebo poses."""
-import json,math
+import json,math,time
 from copy import deepcopy
 from uuid import uuid4
 from pathlib import Path
@@ -9,15 +9,17 @@ from rclpy.node import Node
 from rclpy.action import ActionClient
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
+from action_msgs.msg import GoalStatus
 from tf2_ros import Buffer,TransformListener
 from ament_index_python.packages import get_package_share_directory
 from control_msgs.action import GripperCommand
+from controller_manager_msgs.srv import ListHardwareComponents
 from builtin_interfaces.msg import Duration, Time as TimeMsg
 from geometry_msgs.msg import Pose
 from sensor_msgs.msg import Imu, JointState
 from gazebo_msgs.msg import ContactsState
 from nav_msgs.msg import Odometry,OccupancyGrid
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 from std_srvs.srv import Trigger
 from moveit_msgs.action import ExecuteTrajectory
 from moveit_msgs.srv import (GetCartesianPath,GetMotionPlan,ApplyPlanningScene,GetPositionIK,
@@ -72,18 +74,30 @@ def hold_other_arm_axes(trajectory, state):
                 setattr(point, field, [values[0], 0., 0., 0.])
 
 
+def four_position_interfaces_claimed(components):
+    required = {f'{joint}/position' for joint in JOINTS}
+    return any(row.name == 'InterbotixArm' and row.state.label == 'active' and required <= {
+        i.name for i in row.command_interfaces if i.is_available and i.is_claimed
+    } for row in components)
+
+
 class RedockRequired(RuntimeError):
     pass
 
 
-def plan_field_cartesian(arm, joints, goal, phase, *, preview=False):
+class ArmFeedbackInterrupted(RuntimeError):
+    pass
+
+
+def plan_field_cartesian(arm, joints, goal, phase, *, preview=False, scaling=None):
     request = GetCartesianPath.Request(group_name='arm', link_name=TCP,
                                        waypoints=[goal], max_step=.002,
                                        avoid_collisions=True)
     request.header.frame_id = 'base_link'
     request.start_state.joint_state = joints
-    request.max_velocity_scaling_factor = arm.cfg['velocity_scaling']
-    request.max_acceleration_scaling_factor = arm.cfg['velocity_scaling']
+    scaling = arm.cfg['velocity_scaling'] if scaling is None else scaling
+    request.max_velocity_scaling_factor = scaling
+    request.max_acceleration_scaling_factor = scaling
     service = '/course/preview_insertion' if preview else '/compute_cartesian_path'
     result = arm.call(GetCartesianPath, service, request)
     if result.error_code.val != 1 or result.fraction < 1.:
@@ -131,12 +145,29 @@ class Manipulation(Node):
         self.field = (yaml.safe_load((share/'config/field_task.yaml').read_text())
                       if self.declare_parameter('field_task', False).value else None)
         self.real = self.declare_parameter('real', False).value
+        self.surveyed_field = self.declare_parameter('surveyed_field', self.real).value
         self.motion = self.declare_parameter('enable_motion', True).value
         self.real_squeeze = self.declare_parameter('real_squeeze', .015).value
+        self.hardware_ready = not self.real
+        self.hardware_claimed = not self.real
+        self.claim_probe = None
+        self.claim_check_at = 0.
+        self.hardware_epoch = 0
+        self.sdk_receipt = 0.
+        self.sdk_stamp = -1
+        self.sdk_joints = None
+        self.feedback_recovery_pending = None
+        self.feedback_retry_at = 0.
+        self.feedback_recovery_issue = ''
         if self.real:
             from interbotix_xs_msgs.msg import JointSingleCommand
             self.gripper_command_type = JointSingleCommand
             self.real_gripper = self.create_publisher(JointSingleCommand, '/px100/commands/joint_single', 1)
+            self.create_subscription(Bool, '/arm_real/hardware_ready', self.on_hardware_ready, latched())
+            self.create_subscription(JointState, '/px100/joint_states', self.on_sdk_joints, qos_profile_sensor_data)
+            self.feedback_recovery = self.create_client(Trigger, '/arm_debug/recover_feedback')
+            self.hardware_components = self.create_client(ListHardwareComponents,
+                '/px100/controller_manager/list_hardware_components')
         self.visual_grasp = self.declare_parameter('visual_grasp', False).value
         self.pick_paths = None
         self.payload_rotation = None
@@ -144,6 +175,7 @@ class Manipulation(Node):
         self.alignment = None
         self.pickup_prepared = False
         self.stow_id = None
+        self.pick_retry_id = None
         self.pick_record = None
         self.tf=Buffer();self.listener=TransformListener(self.tf,self);self.joints=None;self.joint_time=0.;self.target=None;self.velocity=99.;self.odom_time=0.;self.map=None;self.map_time=0.
         self.contacts={'left':False,'right':False};self.contact_times={'left':0.,'right':0.};self.last_touch=0.;self.observation=None;self.observed_time=0.;self.payload=None;self.phase='ready';self.error='';self.request=None;self.busy=False;self.aborted=False
@@ -178,8 +210,94 @@ class Manipulation(Node):
         self.create_service(Trigger,'/course/arm/cancel',self.cancel)
         self.create_service(Trigger,'/course/arm/confirm_place',self.confirm_place)
         self.create_timer(.1,self.publish)
+        if self.real and self.motion:
+            self.create_timer(.25, self.poll_feedback_recovery)
     def on_joints(self,m):
         self.joints=m;self.joint_time=ros_seconds(self)
+    def on_hardware_ready(self, msg):
+        if self.hardware_ready and not msg.data:
+            self.hardware_epoch += 1
+        if not msg.data:
+            self.hardware_claimed = False
+        self.hardware_ready = msg.data
+
+    def on_sdk_joints(self, msg):
+        positions = dict(zip(msg.name, msg.position))
+        stamp = Time.from_msg(msg.header.stamp).nanoseconds
+        now = time.monotonic()
+        if (stamp > 0 and (stamp > self.sdk_stamp or (stamp < self.sdk_stamp and now - self.sdk_receipt > .5))
+                and all(math.isfinite(positions.get(j, math.nan)) for j in JOINTS)):
+            self.sdk_stamp, self.sdk_receipt = stamp, now
+            self.sdk_joints = msg
+
+    def feedback_available(self):
+        return not self.real or (self.hardware_ready and self.hardware_claimed and
+                                 time.monotonic() - self.sdk_receipt <= .5
+                                 and self.joints is not None and ros_seconds(self) - self.joint_time <= .5)
+
+    def poll_arm_claim(self, now):
+        result = self.claim_probe
+        if result is not None:
+            pending, started, epoch = result
+            if pending.done() or now - started >= 3.:
+                self.claim_probe = None
+                if not pending.done():
+                    pending.cancel()
+                elif self.hardware_ready and epoch == self.hardware_epoch:
+                    try:
+                        self.hardware_claimed = four_position_interfaces_claimed(pending.result().component)
+                    except Exception:
+                        self.hardware_claimed = False
+                self.claim_check_at = now + 1.
+        if (self.claim_probe is None and self.hardware_ready and now >= self.claim_check_at
+                and (not self.hardware_claimed or not self.busy) and self.hardware_components.service_is_ready()):
+            self.claim_probe = (self.hardware_components.call_async(ListHardwareComponents.Request()),
+                                now, self.hardware_epoch)
+
+    def poll_feedback_recovery(self):
+        now = time.monotonic()
+        self.poll_arm_claim(now)
+        pending = self.feedback_recovery_pending
+        if pending is not None:
+            future, started = pending
+            if not future.done() and now - started < 90.:
+                return
+            if not future.done():
+                future.cancel()
+                issue = '恢复服务没有返回'
+            else:
+                try:
+                    reply = future.result()
+                    issue = '' if reply.success else reply.message
+                except Exception as exc:
+                    issue = str(exc)
+            if issue and issue != self.feedback_recovery_issue:
+                self.get_logger().warning('Arm feedback recovery remains on hold: ' + issue)
+            self.feedback_recovery_issue = issue
+            self.feedback_recovery_pending = None
+            self.feedback_retry_at = now + 1.
+            return
+        if (not self.hardware_ready and now >= self.feedback_retry_at
+                and now - self.sdk_receipt <= .5 and self.velocity <= .015
+                and ros_seconds(self) - self.odom_time <= .5
+                and self.feedback_recovery.service_is_ready()):
+            self.get_logger().info('Fresh SDK joint frames received; requesting feedback-only arm recovery')
+            self.feedback_recovery_pending = (self.feedback_recovery.call_async(Trigger.Request()), now)
+
+    def await_arm_feedback(self, label):
+        if self.feedback_available() and self.feedback_recovery_pending is None:
+            return
+        self.phase = 'feedback_hold'
+        self.error = '等待机械臂 SDK 的新反馈：' + label
+        self.publish()
+        while rclpy.ok() and not self.aborted:
+            if self.feedback_recovery_pending is None and self.feedback_available():
+                self.error, self.phase = '', label
+                self.get_logger().info('SDK feedback resumed; replanning ' + label)
+                self.publish()
+                return
+            rclpy.spin_once(self, timeout_sec=.05)
+        raise RuntimeError('Canceled' if self.aborted else 'ROS stopped')
     def odom(self,m):self.velocity=abs(m.twist.twist.linear.x)+abs(m.twist.twist.angular.z);self.odom_time=ros_seconds(self)
     def observed(self,m):self.observation=json.loads(m.data);self.observed_time=ros_seconds(self)
     def mapped(self,m):self.map=m;self.map_time=ros_seconds(self)
@@ -195,8 +313,12 @@ class Manipulation(Node):
         if not self.field and not self.busy and self.phase=='carrying' and ros_seconds(self)-self.last_touch>.4:
             self.phase='failed';self.error='Payload contact lost while carrying'
         publish_json(self.pub,dict(phase=self.phase,busy=self.busy,error=self.error,payload_offset=self.payload,stow_id=self.stow_id,
+            pick_retry_id=self.pick_retry_id,
             target_stamp=(self.target or {}).get('stamp') if self.field else None,
-            pick_record=self.pick_record,base_insert=self.insert_request,pickup_prepared=self.pickup_prepared,alignment=self.alignment,contact=self.contacts,ready=self.joints is not None and ros_seconds(self)-self.joint_time<.5))
+            pick_record=self.pick_record,base_insert=self.insert_request,pickup_prepared=self.pickup_prepared,alignment=self.alignment,contact=self.contacts,
+            ready=self.joints is not None and ros_seconds(self)-self.joint_time<.5 and
+                self.feedback_available() and self.feedback_recovery_pending is None,
+            feedback_error=self.feedback_recovery_issue))
     def start(self,op,r):
         if self.real and not self.motion:
             r.success = False
@@ -211,6 +333,9 @@ class Manipulation(Node):
         if r.success and op == 'stow':
             self.stow_id = uuid4().hex
             r.message = self.stow_id
+        if r.success and op == 'pick_from_current':
+            self.pick_retry_id = uuid4().hex
+            r.message = self.pick_retry_id
         return r
     def cancel(self,q,r):self.aborted=True;self.stop_pub.publish(String(data='stop'));r.success=True;r.message='Arm stop requested; fingers remain engaged';return r
     def confirm_place(self,q,r):
@@ -289,7 +414,12 @@ class Manipulation(Node):
             obj.primitives.append(SolidPrimitive(type=SolidPrimitive.BOX,dimensions=[r+.01,r+.01,.8]));obj.primitive_poses.append(pose)
         if not len(p):obj.operation=CollisionObject.REMOVE
         return obj
-    def fk(self,joints,link=TCP):
+    def fk(self,joints,link=TCP, *, sdk=False):
+        if sdk:
+            # The SDK's gripper encoder is not an active variable in this URDF.
+            positions = dict(zip(joints.name, joints.position))
+            joints = JointState(header=joints.header, name=JOINTS,
+                                position=[positions[joint] for joint in JOINTS])
         req=GetPositionFK.Request(fk_link_names=[link]);req.header.frame_id='base_link';req.robot_state.joint_state=joints
         result=self.call(GetPositionFK,'/compute_fk',req)
         if result.error_code.val!=1:raise RuntimeError('FK failed')
@@ -388,7 +518,7 @@ class Manipulation(Node):
         forward = Rotation.from_quat([q.x, q.y, q.z, q.w]).as_matrix()[:,0]
         q.x, q.y, q.z, q.w = map(float, level_orientation(
             math.atan2(forward[1],forward[0]), self.field_up()).as_quat())
-        self.execute_arm(plan_field_cartesian(self, joints, goal, 'leveling'), 'leveling')
+        self.cartesian_arm(goal, 'leveling')
 
     def field_insert(self, pose, release_boundary=None):
         self.require_stationary()
@@ -415,7 +545,7 @@ class Manipulation(Node):
             release_boundary()
         self.phase = 'grasp'
         self.publish()
-        self.execute_arm(plan_field_cartesian(self, joints, goal, 'grasp'), 'grasp')
+        self.cartesian_arm(goal, 'grasp')
 
     def verify_insertion(self, positions, goal):
         start = deepcopy(self.joints)
@@ -439,14 +569,29 @@ class Manipulation(Node):
         goal.position.x += float(lift[0])
         goal.position.y += float(lift[1])
         goal.position.z += float(lift[2])
-        trajectory = plan_field_cartesian(self, joints, goal, 'lifting')
-        self.execute_arm(trajectory, 'lifting')
-        return trajectory
+        return self.cartesian_arm(goal, 'lifting')
+
+    def cartesian_arm(self, goal, label, *, scaling=None):
+        return self.resumable_arm(label, lambda: plan_field_cartesian(
+            self, deepcopy(self.joints), goal, label, scaling=scaling))
 
     def require_stationary(self):
         self.until(lambda: self.velocity <= .015 and ros_seconds(self)-self.odom_time <= .5)
 
     def arm(self,values,label, *, waist_only=False):
+        return self.resumable_arm(label, lambda: self.plan_arm(values, label, waist_only=waist_only))
+
+    def resumable_arm(self, label, plan):
+        while True:
+            self.await_arm_feedback(label)
+            trajectory = plan()
+            try:
+                self.execute_arm(trajectory, label)
+                return trajectory
+            except ArmFeedbackInterrupted:
+                pass  # Rebuild the motion from the latest encoder state, never replay the stale start.
+
+    def plan_arm(self,values,label, *, waist_only=False):
         self.phase=label;self.publish()
         req=GetMotionPlan.Request();p=req.motion_plan_request;p.group_name='pick_waist' if waist_only else 'arm';p.pipeline_id='ompl';p.planner_id='RRTConnectkConfigDefault'
         p.start_state.joint_state=self.joints;p.allowed_planning_time=5.;p.num_planning_attempts=5
@@ -456,16 +601,44 @@ class Manipulation(Node):
         if plan.error_code.val!=1:raise RuntimeError(f'{label}: planning failed {plan.error_code.val}')
         if waist_only:
             hold_other_arm_axes(plan.trajectory, p.start_state.joint_state)
-        self.execute_arm(plan.trajectory, label)
         return plan.trajectory
 
     def execute_arm(self, trajectory, label):
+        if not self.feedback_available():
+            raise ArmFeedbackInterrupted(label)
+        epoch = self.hardware_epoch
         self.until(self.execute.server_is_ready, deadline=None if self.field else ros_seconds(self)+5.)
-        h=self.wait(self.execute.send_goal_async(ExecuteTrajectory.Goal(trajectory=trajectory)))
-        if not h.accepted:raise RuntimeError('Arm trajectory rejected')
+        pending = self.execute.send_goal_async(ExecuteTrajectory.Goal(trajectory=trajectory))
+        try:
+            h = self.wait(pending)
+        except Exception:
+            def cancel_when_accepted(future):
+                handle = future.result()
+                if handle is not None and handle.accepted:
+                    handle.cancel_goal_async()
+            pending.add_done_callback(cancel_when_accepted)
+            raise
+        if not h.accepted:
+            if not self.feedback_available() or self.hardware_epoch != epoch:
+                raise ArmFeedbackInterrupted(label)
+            raise RuntimeError('Arm trajectory rejected')
         result = h.get_result_async()
-        r=self.wait(result,120)
-        if r.result.error_code.val!=1:raise RuntimeError(f'{label}: execution failed {r.result.error_code.val}')
+        try:
+            self.until(lambda: result.done() or not self.feedback_available() or self.hardware_epoch != epoch,
+                       deadline=None if self.field else ros_seconds(self)+120.)
+        except Exception:
+            if not result.done():
+                h.cancel_goal_async()
+            raise
+        if not self.feedback_available() or self.hardware_epoch != epoch:
+            if not result.done():
+                h.cancel_goal_async()
+                self.stop_pub.publish(String(data='stop'))
+                self.until(result.done, abortable=False)
+            raise ArmFeedbackInterrupted(label)
+        r = result.result()
+        if r.status != GoalStatus.STATUS_SUCCEEDED or r.result.error_code.val != 1:
+            raise RuntimeError(f'{label}: execution failed {r.result.error_code.val} (action status {r.status})')
         if not self.field:self.settle(.4)
     def grip(self,position,effort=None,wait_for_motion=True):
         if self.real:
@@ -487,6 +660,8 @@ class Manipulation(Node):
         if any(result.status != 4 for result in results):raise RuntimeError('Gripper failed')
         if not self.field:self.settle(.4)
     def grip_real(self, position, wait_for_motion):
+        phase = self.phase
+        self.await_arm_feedback(phase)
         from interbotix_xs_msgs.srv import RegisterValues, RobotInfo
         args = {'cmd_type': 'single', 'name': 'gripper'}
         info = self.call(RobotInfo, '/px100/get_robot_info', RobotInfo.Request(**args))
@@ -677,22 +852,60 @@ class Manipulation(Node):
         start = self.latest_transform('odom', 'base_link')
         axis = start[:2, 0].copy()
         axis /= np.linalg.norm(axis)
+        target = start[:2, 3] + travel * axis
         token = str(self.get_clock().now().nanoseconds)
-        self.insert_request = dict(token=token, axis=axis.tolist(), direction=int(np.sign(travel)),
-                                   goal=(start[:2, 3] + travel * axis).tolist())
         self.phase = phase
-        self.publish()
+        self.insert_request = dict(token=token, axis=axis.tolist(), direction=int(np.sign(travel)), goal=target.tolist())
         try:
+            self.publish()
             self.until(lambda: self.insert_ack == token)
         finally:
             self.insert_request = None
             self.publish()
         return self.latest_transform('base_link', 'odom') @ start
 
-    def base_insert(self, center, rotation, travel, support):
+    def grasp_joint_sample(self):
+        return self.sdk_joints if self.real else self.joints
+
+    def confirm_grasp_height(self, target_z):
+        self.phase = 'grasp_rise_readback'
+        self.publish()
+        tolerance = self.field['arm']['grasp_rise_tolerance']
+        previous = self.grasp_joint_sample()
+        last_angles = None
+        while True:
+            self.await_arm_feedback('grasp_rise_readback')
+            self.until(lambda: self.grasp_joint_sample() is not previous or not self.feedback_available())
+            if not self.feedback_available():
+                continue
+            previous = self.grasp_joint_sample()
+            positions = dict(zip(previous.name, previous.position))
+            angles = tuple(positions[joint] for joint in JOINTS)
+            if angles != last_angles:
+                # Equal encoder angles imply equal TCP height in base_link.
+                height = self.fk(previous, sdk=self.real).position.z
+                last_angles = angles
+            if self.feedback_available() and abs(height - target_z) <= tolerance:
+                self.get_logger().info(f'Grasp rise confirmed: TCP z={height:.4f} m, target={target_z:.4f} m')
+                return
+
+    def base_insert(self, center, rotation, travel, support, *, rise=0.):
         if travel <= 0.:
             raise RuntimeError('Insertion endpoint is behind the open fingers')
         self.release_front_boundary()
+        if rise:
+            self.phase = 'grasp_rise'
+            self.publish()
+            self.require_stationary()
+            self.await_arm_feedback(self.phase)
+            goal = self.fk(self.grasp_joint_sample(), sdk=self.real)
+            goal.position.z += rise
+            self.apply([support, self.field_object(center, rotation), self.surrounding_walls()])
+            scaling = self.field['arm']['grasp_rise_scaling']
+            self.cartesian_arm(goal, 'grasp_rise', scaling=scaling)
+            self.confirm_grasp_height(goal.position.z)
+            self.get_logger().info(f'Cartesian rise {rise*1000:.1f} mm completed; '
+                                   f'requesting base advance {travel*1000:.1f} mm')
         change = self.station_translation(travel, 'base_insert')
         center = change[:3, :3] @ center + change[:3, 3]
         rotation = Rotation.from_matrix(change[:3, :3]) * rotation
@@ -733,8 +946,21 @@ class Manipulation(Node):
         return center, rotation
 
     def preset_visual_pickup(self, center, rotation, recipe, support, from_current):
-        if not from_current:
-            self.arm(recipe['pregrasp_seed'], 'pregrasp')
+        # A trajectory action can report success before the physical arm
+        # reaches the preset. Do not derive a waist target from that pose.
+        preset = np.asarray(recipe['pregrasp_seed'], dtype=float)
+        tolerance = math.radians(3.)  # Real controller's configured goal tolerance.
+        current = lambda: np.array([self.joints.position[self.joints.name.index(j)] for j in JOINTS])
+        if not from_current or not np.all(np.abs(current() - preset) <= tolerance):
+            self.arm(preset.tolist(), 'pregrasp')
+            finished = ros_seconds(self)
+            self.until(lambda: self.joint_time > finished)
+        actual = current()
+        error = np.abs(actual - preset)
+        if not np.all(error <= tolerance):
+            details = ', '.join(f'{joint}={math.degrees(delta):.1f}°' for joint, delta in zip(JOINTS, error))
+            raise RuntimeError('实测关节未到预抓取位，不进入腰轴对正：' + details)
+        self.get_logger().info('Pregrasp confirmed from joint feedback: ' + json.dumps(actual.tolist()))
         self.gimbal_move('restore_view')
         self.phase = 'vision_align'
         self.publish()
@@ -781,6 +1007,9 @@ class Manipulation(Node):
                                f'stem clearance={(gap-half_stem)*1000:.1f} mm, advance={travel:.3f} m')
         if gap < half_stem:
             raise RuntimeError('腰轴对正后，物块中柱仍在直行可插入的两指间隙之外')
+        rise = recipe.get('grasp_rise', 0.)
+        if rise:
+            return self.base_insert(center, rotation, travel, support, rise=rise)
         return self.base_insert(center, rotation, travel, support)
 
     def fresh_jaw_observation(self):
@@ -808,7 +1037,7 @@ class Manipulation(Node):
 
         normal = face(rotation, center)
         self.set_front_boundary(center, normal, workpiece_front(center, rotation, normal))
-        if self.real:
+        if self.surveyed_field:
             return self.preset_visual_pickup(center, rotation, recipe, support, from_current)
         candidate = recipe
         if not from_current:
@@ -900,13 +1129,14 @@ class Manipulation(Node):
         target = self.target['objects'][key]
         visual_pick = self.visual_grasp and op == 'pick'
         center = (transform @ np.array([*target['position'], 1.]))[:3]
-        height = self.field['bowl']['height']
+        bowl_height = self.field['bowl']['height']
+        height = recipe.get('real_pick_support_collision_height', bowl_height) if self.real and op == 'pick' else bowl_height
         half_piece = self.field['marker']['workpiece_height'] / 2
         top = center.copy()
         if op == 'pick':top[2] -= half_piece
         support_pose = Pose()
         support_pose.position.x, support_pose.position.y, support_pose.position.z = map(
-            float, top - np.array([0, 0, height / 2]))
+            float, top - np.array([0, 0, bowl_height - height / 2]))
         support_pose.orientation.w = 1.
         support = CollisionObject(id='field_support', operation=CollisionObject.ADD)
         support.header.frame_id = 'base_link'
@@ -918,10 +1148,10 @@ class Manipulation(Node):
         if op == 'pick':
             heading = target['yaw'] + math.atan2(transform[1, 0], transform[0, 0])
             rotation = Rotation.from_euler('z', heading)
-            if self.real and visual_pick and not from_current:
+            if self.surveyed_field and visual_pick and not from_current:
                 center, rotation = self.retreat_for_preset(center, rotation, support, recipe)
             self.apply([self.field_object(center, rotation)])
-            if self.real or not from_current:
+            if self.surveyed_field or not from_current:
                 self.grip(self.cfg['open'])
             self.alignment = None
             if visual_pick:
@@ -973,7 +1203,13 @@ class Manipulation(Node):
             for path, phase in ((carry_path, 'preplace'), (lift_path, 'placing')):
                 self.phase = phase
                 self.publish()
-                self.execute_arm(reverse_arm_trajectory(path), phase)
+                replay = reverse_arm_trajectory(path)
+                try:
+                    self.execute_arm(replay, phase)
+                except ArmFeedbackInterrupted:
+                    endpoint = replay.joint_trajectory
+                    final = dict(zip(endpoint.joint_names, endpoint.points[-1].positions, strict=True))
+                    self.arm([final[name] for name in JOINTS], phase)
             self.grip(self.cfg['open'], effort=recipe['opening_effort'])
             # Freeze the released object's pose before the chassis retreats.
             # MoveIt's planning frame moves with the base on this robot.

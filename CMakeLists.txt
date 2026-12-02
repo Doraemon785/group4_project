@@ -57,6 +57,8 @@ target_compile_definitions(tony_course_requests_bt PRIVATE BT_PLUGIN_EXPORT)
 ament_target_dependencies(tony_course_requests_bt behaviortree_cpp_v3 nav2_behavior_tree
   nav2_util nav2_msgs nav_msgs rclcpp rclcpp_action nav2_costmap_2d tf2_ros)
 install(TARGETS tony_course_requests_bt LIBRARY DESTINATION lib)
+# Nav2 resolves its BT plugins by library name through the package environment.
+ament_environment_hooks("${ament_cmake_package_templates_ENVIRONMENT_HOOK_LIBRARY_PATH}")
 find_package(rviz_common REQUIRED)
 find_package(rviz_default_plugins REQUIRED)
 find_package(rviz_rendering REQUIRED)
@@ -68,7 +70,8 @@ if(gazebo_VERSION VERSION_EQUAL "11.10.2")
 endif()
 pluginlib_export_plugin_description_file(nav2_core strict_smac_plugin.xml)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc)
-add_library(tony_envelope_clearance SHARED src/envelope_clearance_layer.cpp)
+add_library(tony_envelope_clearance SHARED
+  src/envelope_clearance_layer.cpp src/scoped_obstacle_layer.cpp)
 ament_target_dependencies(tony_envelope_clearance nav2_costmap_2d pluginlib)
 target_include_directories(tony_envelope_clearance PRIVATE ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(tony_envelope_clearance ${OpenCV_LIBS})
@@ -149,6 +152,8 @@ target_link_libraries(tony_traffic_gui_sync ${GAZEBO_LIBRARIES} ${GAZEBO_GUI_LIB
 install(TARGETS tony_traffic_gui_sync LIBRARY DESTINATION lib)
 
 # Explicit lists keep local archives and unrelated files out of the package.
+install(FILES maps/real_field.yaml maps/real_field.pgm maps/real_field_landmarks.yaml
+  DESTINATION share/${PROJECT_NAME}/maps)
 install(DIRECTORY urdf meshes DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY config/moveit config/field DESTINATION share/${PROJECT_NAME}/config)
 install(DIRECTORY gazebo/traffic DESTINATION share/${PROJECT_NAME}/gazebo)
@@ -197,6 +202,7 @@ install(FILES
   rviz/collision_compare_side_by_side.rviz
   rviz/arm_moveit.rviz
   rviz/slam_navigation.rviz
+  rviz/real_field.rviz
   rviz/slam_raw_map.rviz
   rviz/traffic_test.rviz
   DESTINATION share/${PROJECT_NAME}/rviz)
@@ -204,12 +210,16 @@ install(PROGRAMS
   scripts/publish_zero_joint_states.py
   scripts/arm_sparse_jtc.py
   scripts/plot_arm_voltage.py
+  scripts/robot_lidar_panel.py
   scripts/prepare_real_arm_session.py
   scripts/gazebo_pick_task.py
   scripts/course_robot_state.py
   scripts/course_rgbd.py
   scripts/course_controller_startup.py
+  scripts/course_localization_startup.py
   scripts/course_gimbal.py
+  scripts/course_native_drive.py
+  scripts/measure_base_turn.py
   scripts/course_camera_debug.py
   scripts/course_camera_transport.py
   scripts/course_manipulation.py

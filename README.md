@@ -1,4 +1,24 @@
-# Online SLAM navigation
+# Mobile manipulation course
+
+## Physical course on the surveyed field
+
+The physical course uses Nav2 Map Server and AMCL on the saved occupancy grid. After starting the robot interfaces, open the course windows on the workstation:
+
+```bash
+ros2 launch tony_slam full_course.launch.py real:=true domain_id:=129 enable_motion:=false
+```
+
+With the robot inside the surveyed field, initialize AMCL from another sourced terminal:
+
+```bash
+bash scripts/localize_real_field.sh 129
+```
+
+AMCL distributes particles over the map’s free cells and possible headings, then scores them against the lidar observations. Check in RViz that particles cluster at the robot’s actual location, its heading is correct, and scan returns align with the walls. This procedure requires no starting coordinates or heading from the operator. RViz **2D Pose Estimate** is an optional way to seed the filter when the approximate pose is known.
+
+For a physical run, use `enable_motion:=true` and click **开始完整课程** after localization. The mission sends the surveyed northwest, southwest and southeast corner goals in the map frame. Station docking uses live camera observations. The return goal includes the position and heading measured when this run began. The operator does not need to type corner coordinates. [Physical course instructions](Docs/full_course/README.md#真机调试) · [Surveyed corner goals](maps/real_field_landmarks.yaml)
+
+The global static layer uses the saved grid throughout the run. Inflation, robot clearance and station keepouts are applied on top of it. Live lidar marks and clears temporary obstacles in the rolling local costmap. The default full-course Gazebo simulation also uses this map and AMCL. The original online-mapping course is available with `use_surveyed_field:=false`. [Field map](maps/real_field.yaml)
 
 ## Gazebo: fixed-base pick and hold
 

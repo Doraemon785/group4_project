@@ -112,6 +112,10 @@ class FieldTargetTests(unittest.TestCase):
             black_invalid = np.where(tape, 0., depth)
             squares = floor_squares(image, black_invalid, k, None, camera, side)
             self.assertEqual(len(squares), 1)
+            self.assertTrue(floor_squares(image, black_invalid, k, None, camera, side, strict=True))
+            self.assertFalse(floor_squares(image, black_invalid, k, None, camera, side * 1.3, strict=True))
+            stripe = np.where(tape & (xy[:, :, 0] < -.04), 28, 170).astype(np.uint8)
+            self.assertFalse(floor_squares(stripe, black_invalid, k, None, camera, side, strict=True))
             np.testing.assert_allclose(squares[0][0], [distance,.03,0.], atol=.009)
             # Project the top and side of a low offset bowl. It can cover the
             # far line and the centre of the frame in the RGB image.
@@ -131,6 +135,12 @@ class FieldTargetTests(unittest.TestCase):
             solid = np.where(radius < side/2, 28, 170).astype(np.uint8)
             self.assertFalse(floor_squares(solid, depth, k, None, camera, side))
             self.assertFalse(floor_squares(image, depth*.70, k, None, camera, side))
+        for width, expected in ((.078, False), (.125, True), (.203, True), (.247, False)):
+            r = np.max(np.abs(xyz[:, :, :2] - [.7, .03]), axis=2)
+            stripe = (r < width/2) & (r > width/2-.006)
+            image = np.where(stripe, 28, 170).astype(np.uint8)
+            found = floor_squares(image, depth, k, None, camera, .15, strict=True, side_bounds=(.10, .22))
+            self.assertEqual(bool(found), expected)
 
     def test_bowl_center_is_not_tape_center(self):
         x, y = np.meshgrid(np.linspace(-.078, .078, 35), np.linspace(-.078, .078, 35))

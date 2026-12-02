@@ -37,6 +37,7 @@ class CourseGimbal(Node):
     def __init__(self):
         super().__init__('course_gimbal')
         self.real = self.declare_parameter('real', False).value
+        self.surveyed_field = self.declare_parameter('surveyed_field', self.real).value
         self.motion = self.declare_parameter('enable_motion', True).value
         self.last_real_command = None
         self.tag_overlay = None
@@ -68,11 +69,17 @@ class CourseGimbal(Node):
         self.joint_time = self.mission_time = 0.
         self.bowl_geometry = task['bowl']
         self.find_square = False
+        self.scan_station = None
+        self.scan_started = None
         self.square_visible = False
         self.square_hint = None
         self.place = False
         self.bowl_observation = None
         self.bowl_hint = None
+        self.pick_hint = None
+        self.live_pick_tag = None
+        self.live_pickup = False
+        self.live_pick_stamp = None
         self.aim_stamp = None
         self.track = False
         self.inserting_or_lifting = False
@@ -88,6 +95,18 @@ class CourseGimbal(Node):
             self.commands = self.create_publisher(JointTrajectory, controller+'/joint_trajectory', 1)
             self.home_action = ActionClient(self, FollowJointTrajectory, controller+'/follow_joint_trajectory')
         self.saved_view = None
+        self.last_pick_view = None
+        self.pick_focus_odom = None
+        self.pick_square = None
+        self.home_requested = False
+        self.pick_tag_map = None
+        self.pick_tag_map_stamp = None
+        self.pick_epoch = None
+        self.pick_since = 0.
+        self.pick_reacquire = False
+        self.pick_corner_search = False
+        self.pick_search_pitch = None
+        self.arm_phase = None
         self.station_goal = None
         self.homing = False
         pointing_group = MutuallyExclusiveCallbackGroup()
@@ -162,7 +181,15 @@ class CourseGimbal(Node):
         if self.angles is None or ros_seconds(self) - self.joint_time >= .5:
             response.message = '无法保存取物时的云台角度'
             return response
-        self.saved_view = self.angles.copy()
+        # A retry may start while the camera is still parked looking up.
+        # Preserve the real observing angle instead of saving the parked angle.
+        if self.saved_view is None:
+            if self.last_pick_view is not None:
+                self.saved_view = self.last_pick_view.copy()
+            elif abs(self.angles[1] + self.cfg['angle_limit']) > math.radians(1):
+                self.saved_view = self.angles.copy()
+            else:
+                self.saved_view = np.array([0., self.cfg['search_pitch']])
         return await self.look_up(request, response)
 
     async def look_up(self, request, response):
@@ -172,10 +199,27 @@ class CourseGimbal(Node):
         if self.saved_view is None:
             response.message = '本次取物观察角未记录'
             return response
-        return await self.point_to(self.saved_view, response)
+        target = self.saved_view
+        if self.angles is not None:
+            projected = CourseGimbal.pickup_focus_direction(self)
+            if projected is not None:
+                target = np.clip(projected, -self.cfg['angle_limit'], self.cfg['angle_limit'])
+        result = await self.point_to(target, response)
+        if result.success and self.live_pickup:
+            self.last_pick_view = target.copy()
+            self.station_goal = None  # Hand pointing control back to live vision.
+            self.command = self.angles.copy()
+            self.pick_since = ros_seconds(self)  # Ignore frames captured during the return slew.
+            self.pick_reacquire = True
+            self.pick_search_pitch = float(self.angles[1])
+            self.scan_started = None
+        return result
 
     async def home(self, request, response):
-        return await self.point_to(np.zeros(2), response)
+        result = await self.point_to(np.zeros(2), response)
+        if result.success:
+            self.saved_view = self.last_pick_view = None
+        return result
 
     async def point_to(self, target, response):
         self.station_goal = np.asarray(target).copy()
@@ -203,9 +247,13 @@ class CourseGimbal(Node):
 
     def mission(self, msg):
         state = json.loads(msg.data)
-        if state.get('stage') not in ('settle', 'manipulate'):
+        if state.get('stage') not in ('settle', 'retry_pick', 'manipulate'):
             self.station_goal = None
         self.find_square = bool(state.get('gimbal_find_square'))
+        station = state.get('gimbal_scan_station')
+        if station != self.scan_station:
+            self.scan_started = None
+        self.scan_station = station
         self.square_hint = state.get('gimbal_square')
         self.square_visible = bool(state.get('gimbal_square_visible'))
         place = bool(state.get('gimbal_place'))
@@ -216,11 +264,35 @@ class CourseGimbal(Node):
             self.last_bowl_depth = None
             self.bowl_pixel_error = None
         self.place = place
+        place_prior = place and bool(state.get('gimbal_place_prior'))
+        if place_prior and not getattr(self, 'place_prior', False):
+            self.image_goal = None
+        self.place_prior = place_prior
         self.track = bool(state.get('gimbal_track'))
+        self.pick_corner_search = bool(state.get('gimbal_pick_corner_search'))
+        self.home_requested = bool(state.get('gimbal_home'))
         arm = state.get('arm') or {}
         self.bowl_hint = state.get('gimbal_bowl')
+        self.live_pick_tag = state.get('gimbal_pick_tag')
+        pickup = bool(state.get('gimbal_live_pickup'))
+        epoch = state.get('gimbal_pick_run') if pickup else None
+        if pickup != self.live_pickup or epoch != self.pick_epoch:
+            self.pick_focus_odom = self.last_pick_view = self.saved_view = None
+            self.pick_square = None
+            self.pick_tag_map = None
+            self.pick_tag_map_stamp = None
+            self.pick_since = ros_seconds(self)
+            self.scan_started = None
+            self.pick_reacquire = False
+            self.pick_search_pitch = None
+        self.pick_epoch, self.live_pickup = epoch, pickup
+        self.live_pick_stamp = state.get('gimbal_pick_observation_stamp')
+        station = state.get('station') or {}
+        self.pick_hint = ((station.get('objects') or {}).get('workpiece')
+                          if station.get('frame') == 'odom' and station.get('stage') == 'pick' else None)
         at_station = bool(state.get('gimbal_hold'))
         phase = arm.get('phase')
+        self.arm_phase = phase
         self.inspect = at_station and phase in ('pregrasp', 'leveling', 'vision_align', 'vision_correct')
         self.inserting_or_lifting = at_station and phase in ('grasp', 'lifting')
         self.metrics = arm.get('alignment') or {}
@@ -316,6 +388,8 @@ class CourseGimbal(Node):
                     position=(odom[:3,:3].T @ (fit[0] - odom[:3,3])).tolist(), radius=float(fit[1]))
                 center = base[:3,:3].T @ (fit[0] - base[:3,3])
                 self.bowl_pixel_error = (intrinsics.diagonal()[:2] * center[:2] / center[2]).tolist()
+                if getattr(self, 'place_prior', False):
+                    return
                 self.image_goal = self.angles + np.array([
                     -math.atan2(center[0], center[2]), math.atan2(center[1], center[2])])
             return
@@ -334,7 +408,7 @@ class CourseGimbal(Node):
             self.image_goal = None
             bgr = self.bridge.imgmsg_to_cv2(image, 'bgr8')
             gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-            detections = detect_pickup_tag(gray, self.detector, bgr=bgr, white_plate=self.real)
+            detections = detect_pickup_tag(gray, self.detector, bgr=bgr, white_plate=self.surveyed_field)
             quads, ids, _ = detections
             if self.real:
                 if ids is not None:
@@ -378,15 +452,15 @@ class CourseGimbal(Node):
         depth_image = self.bridge.imgmsg_to_cv2(depth, 'passthrough')
         if depth.encoding == '16UC1':
             depth_image = depth_image * .001
-        pose = marker_pose(gray, intrinsics, np.asarray(self.info.d), self.marker['black_side'],
+        pose = marker_pose(gray, intrinsics, np.asarray(self.info.d), self.marker['real_black_side' if self.surveyed_field else 'black_side'],
                            camera, detections=detections, depth=depth_image)
         if pose is None:
             return
         _, top, rotation = pose
-        if self.inspect:
+        center = odom[:3, :3] @ (top - rotation[:, 2] * self.marker['workpiece_height'] / 2) + odom[:3, 3]
+        if self.inspect and (not getattr(self, 'pick_reacquire', False) or self.near_pick_square(center)):
             quad = detections[0][0].reshape(4, 2)
             self.inspect_grasp(stamp, header, gray, depth_image, intrinsics, camera, top, rotation, quad)
-        center = odom[:3, :3] @ (top - rotation[:, 2] * self.marker['workpiece_height'] / 2) + odom[:3, 3]
         axis = odom[:3, :3] @ rotation[:, 0]
         if self.samples and seconds - self.samples[-1][0] > self.cfg['observation_timeout']:
             self.samples.clear()
@@ -398,29 +472,111 @@ class CourseGimbal(Node):
                          position=median.tolist(), yaw=math.atan2(heading[1], heading[0]))))
 
     def remembered_direction(self):
-        if getattr(self, 'find_square', False):
-            if self.square_hint is None:
-                return None
-            top = np.asarray(self.square_hint)
-        elif self.place:
-            if self.bowl_hint is None:
-                return None
+        if self.bowl_hint is not None:
             top = np.asarray(self.bowl_hint)
-        elif self.samples:
+        elif getattr(self, 'find_square', False) and self.square_hint is not None:
+            top = np.asarray(self.square_hint)
+        elif not self.place and not getattr(self, 'find_square', False) and self.samples:
             top = self.samples[-1][1] + [0., 0., self.marker['workpiece_height'] / 2]
-        elif self.bowl_hint is not None:
-            top = np.asarray(self.bowl_hint) + [0., 0., self.marker['workpiece_height']]
+        elif not self.place and getattr(self, 'pick_hint', None) is not None:
+            top = np.asarray(self.pick_hint['position']) + [0., 0., self.marker['workpiece_height'] / 2]
         else:
             return None
+        return CourseGimbal.aim_at_odom(self, top, wide_angle=getattr(self, 'place_prior', False))
+
+    def aim_at_odom(self, top, wide_angle=False, *, source='odom'):
         try:
             frame = self.info.header.frame_id if getattr(self, 'info', None) and self.info.header.frame_id else 'camera_color_optical_frame'
-            camera = matrix(self.tf.lookup_transform(frame, 'odom', Time()))
+            camera = matrix(self.tf.lookup_transform(frame, source, Time()))
         except TransformException:
             return None
         point = camera[:3, :3] @ top + camera[:3, 3]
+        if wide_angle:
+            # Undo pitch in the optical forward/down plane before solving yaw.
+            # This also works when the observation is behind the raised camera.
+            yaw, pitch = self.angles
+            right, down, forward = point
+            horizontal = forward * math.cos(pitch) - down * math.sin(pitch)
+            vertical = forward * math.sin(pitch) + down * math.cos(pitch)
+            pan = yaw - math.atan2(right, horizontal)
+            return np.array([math.atan2(math.sin(pan), math.cos(pan)),
+                             math.atan2(vertical, math.hypot(right, horizontal))])
         if point[2] <= .05:
             return None
         return self.angles + np.array([-math.atan2(point[0], point[2]), math.atan2(point[1], point[2])])
+
+    def pickup_focus_direction(self):
+        tag = getattr(self, 'pick_tag_map', None)
+        if tag is not None:
+            target = self.aim_at_odom(tag, wide_angle=True, source='map')
+            if target is not None:
+                return target
+        if self.pick_focus_odom is not None:
+            return self.aim_at_odom(self.pick_focus_odom, wide_angle=True)
+        return None
+
+    def live_pickup_direction(self, now):
+        timeout = self.cfg['observation_timeout']
+        def fresh(stamp):
+            return stamp is not None and stamp >= self.pick_since and 0. <= now - stamp <= timeout
+
+        # Image centering is a local feedback loop. Depth and the tape
+        # association are only used to save a position for later reacquisition.
+        pixel_goal = self.image_goal if self.image_goal is not None and fresh(self.last_image_stamp) else None
+        hints = []
+        if fresh(self.live_pick_stamp) and self.square_hint is not None and self.pick_square is None:
+            self.pick_square = np.asarray(self.square_hint)
+        if self.pick_square is None:
+            return ('tag', pixel_goal) if pixel_goal is not None else (None, None)
+        if fresh(self.live_pick_stamp):
+            if self.live_pick_tag is not None and CourseGimbal.near_pick_square(self, self.live_pick_tag):
+                hints.append(('tag', np.asarray(self.live_pick_tag) + [0., 0., self.marker['workpiece_height'] / 2]))
+            hints.extend((kind, np.asarray(point)) for kind, point in
+                         (('bowl', self.bowl_hint), ('tape', self.square_hint))
+                         if point is not None and CourseGimbal.near_pick_square(self, point))
+        tag_top = next((point for kind, point in hints if kind == 'tag'), None)
+        tag_stamp = self.live_pick_stamp
+        if self.samples and fresh(self.samples[-1][0]) and CourseGimbal.near_pick_square(self, self.samples[-1][1]) and (
+                tag_top is None or self.samples[-1][0] >= self.live_pick_stamp):
+            tag_stamp, center, _ = self.samples[-1]
+            tag_top = center + np.array([0., 0., self.marker['workpiece_height'] / 2])
+        if tag_top is not None:
+            self.pick_focus_odom = tag_top
+            mapped_stamp = getattr(self, 'pick_tag_map_stamp', None)
+            if mapped_stamp is None or tag_stamp > mapped_stamp:
+                try:
+                    map_from_odom = matrix(self.tf.lookup_transform('map', 'odom', Time()))
+                    self.pick_tag_map = map_from_odom[:3, :3] @ tag_top + map_from_odom[:3, 3]
+                    self.pick_tag_map_stamp = tag_stamp
+                except TransformException:
+                    pass
+        if pixel_goal is not None:
+            return 'tag', pixel_goal
+        if tag_top is not None:
+            hints = [('tag', tag_top)]
+        if getattr(self, 'pick_tag_map', None) is not None and (not hints or hints[0][0] != 'tag'):
+            return None, None  # Reacquire the mapped tag before following a weaker detection.
+        if hints:
+            kind, self.pick_focus_odom = hints[0]
+            angle = CourseGimbal.aim_at_odom(self, self.pick_focus_odom, wide_angle=True)
+            return kind, angle if angle is not None else (
+                self.last_pick_view if self.last_pick_view is not None else self.angles)
+        return None, None
+
+    def near_pick_square(self, point):
+        return self.pick_square is not None and np.linalg.norm(np.asarray(point[:2]) - self.pick_square[:2]) <= .15
+
+    def scan_direction(self, now, *, pitch=None):
+        limit = self.cfg['angle_limit']
+        if self.scan_started is None or now < self.scan_started[0]:
+            # Start the initial search at the measured yaw.
+            yaw = float(np.clip(self.angles[0], -limit, limit)) if self.scan_station == 'pick' or getattr(
+                self, 'pick_reacquire', False) else 0.
+            self.scan_started = (now, yaw)
+        start, yaw = self.scan_started
+        distance = ((now - start) * self.cfg['rate_limit'] + limit - yaw) % (4 * limit)
+        yaw = abs(distance - 2 * limit) - limit
+        return np.asarray([yaw, self.cfg['search_pitch'] if pitch is None else pitch])
 
     def update(self):
         now = ros_seconds(self)
@@ -441,26 +597,66 @@ class CourseGimbal(Node):
             self.last_overlay = self.last_image_stamp
         ready = self.angles is not None and now - self.joint_time < .5
         tracking = self.track and now - self.mission_time < .6
-        visible = self.square_visible if self.find_square else self.image_goal is not None
+        visible = self.image_goal is not None or (self.find_square and self.square_visible)
+        live_target, live_goal = None, None
+        live_pickup = getattr(self, 'live_pickup', False)
+        reacquiring = live_pickup and getattr(self, 'pick_reacquire', False) and self.arm_phase == 'vision_align'
+        insist_on_tag = reacquiring or getattr(self, 'pick_corner_search', False)
+        if live_pickup:
+            visible = False
+            if tracking and ready and self.station_goal is None and not self.homing and not self.inserting_or_lifting:
+                live_target, live_goal = CourseGimbal.live_pickup_direction(self, now)
+                if insist_on_tag and live_target != 'tag':
+                    live_target, live_goal = None, None
+                visible = live_target is not None
+                if visible:
+                    self.last_pick_view = np.clip(live_goal, -self.cfg['angle_limit'], self.cfg['angle_limit'])
+                elif self.last_pick_view is not None and not insist_on_tag:
+                    live_target = 'pickup_hold'
+                    live_goal = CourseGimbal.pickup_focus_direction(self)
+                    if live_goal is None:
+                        live_goal = self.last_pick_view
+                    else:
+                        self.last_pick_view = np.clip(live_goal, -self.cfg['angle_limit'], self.cfg['angle_limit'])
+        acquired_from_scan = live_target is not None and self.scan_started is not None
+        scanning = (ready and tracking and not visible and not self.homing and self.station_goal is None
+                    and not self.inserting_or_lifting and
+                    ((live_pickup and (self.scan_station == 'pick' or reacquiring) and live_goal is None) or
+                     (not live_pickup and self.scan_station == 'place' and self.square_hint is None)))
+        if scanning and live_pickup:
+            live_target = 'scan'
+            live_goal = (self.scan_direction(now, pitch=self.pick_search_pitch)
+                         if reacquiring else self.scan_direction(now))
+        if not scanning:
+            self.scan_started = None
         aimed = False
         if ready and not self.homing:
             if self.command is None:
                 self.command = self.angles.copy()
+            home_requested = getattr(self, 'home_requested', False)
             if self.station_goal is not None:
                 desired = self.station_goal
+            elif home_requested:
+                desired = np.zeros(2)
             elif tracking and self.inserting_or_lifting:
                 desired = self.command
-            elif tracking and visible and not self.find_square:
+            elif live_pickup and tracking:
+                desired = self.angles if live_goal is None else live_goal
+            elif tracking and self.image_goal is not None:
                 desired = self.image_goal
             elif tracking:
                 desired = self.remembered_direction()
                 if desired is None:
-                    desired = np.asarray([0., self.cfg['search_pitch']])
+                    desired = (self.scan_direction(now) if scanning
+                               else np.asarray([0., self.cfg['search_pitch']]))
+            elif live_pickup and self.track and self.last_pick_view is not None:
+                desired = self.command
             else:
                 desired = np.zeros(2)
             limit = self.cfg['angle_limit']
             goal = np.clip(desired, -limit, limit)
-            if tracking and self.bowl_hint is not None and self.info is not None:
+            if tracking and self.bowl_hint is not None and self.info is not None and (
+                    not live_pickup or live_target == 'bowl'):
                 # Use the same optical deadband as tag tracking. Require a frame
                 # acquired after the camera reached its pointing direction.
                 tol = math.atan2(self.cfg['deadband_pixels'], max(self.info.k[0], self.info.k[4]))
@@ -468,7 +664,11 @@ class CourseGimbal(Node):
             step = self.cfg['rate_limit'] * .05
             self.command += np.clip(goal - self.command, -step, step)
             if self.real:
-                if (tracking or self.station_goal is not None) and self.motion and (self.last_real_command is None or
+                has_target = self.station_goal is not None or home_requested or (tracking and (not live_pickup or live_goal is not None))
+                if has_target and self.motion and (not home_requested or self.commands.get_subscription_count()) and (
+                        self.last_real_command is None or
+                        acquired_from_scan or
+                        (home_requested and np.any(self.last_real_command != 0.)) or
                         np.max(np.abs(goal - self.last_real_command)) >= math.radians(1)):
                     self.aim_real(goal)
                     self.last_real_command = goal.copy()
@@ -481,7 +681,10 @@ class CourseGimbal(Node):
         elif self.aim_stamp is None:
             self.aim_stamp = self.get_clock().now().nanoseconds / 1e9
         inspected = aimed and (self.last_image_stamp or 0.) > self.aim_stamp
-        publish_json(self.status, dict(inspected=inspected, ready=ready, frame_stamp=self.last_image_stamp or 0., tracking=tracking, target="tape" if self.find_square else ("bowl" if self.place else "tag"),
+        target = (live_target or 'none') if live_pickup else (
+                  'tag' if not self.place and self.image_goal is not None else
+                  'bowl' if self.bowl_hint is not None else 'tape' if self.find_square else 'tag')
+        publish_json(self.status, dict(inspected=inspected, ready=ready, frame_stamp=self.last_image_stamp or 0., tracking=tracking, target=target,
                                       bowl_observation=self.bowl_observation if self.place else None,
                                       bowl_pixel_error=self.bowl_pixel_error if self.place and visible else None, visible=visible, position=None if not ready else self.angles.tolist(),
                                       velocity=None if not ready else self.velocities.tolist()))

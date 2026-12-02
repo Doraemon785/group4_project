@@ -31,6 +31,8 @@ from ament_index_python.packages import get_package_share_directory
 
 class TopologicalMission(Node):
     MISSION_PERIOD = 0.25
+    fixed_corners = None
+    fixed_start = None
 
     def __init__(self):
         super().__init__('topological_mission')
@@ -51,6 +53,21 @@ class TopologicalMission(Node):
         self.legs = self.route.get('legs', [])
         if self.legs and len(self.legs) != len(self.route['transitions']) + 1:
             raise ValueError('Topology requires one leg before the first corner and one after each corner')
+        landmarks_file = self.declare_parameter('landmarks_file', '').value
+        self.fixed_start = None
+        if landmarks_file:
+            landmarks = yaml.safe_load(Path(landmarks_file).read_text())
+            corners = landmarks['corners']
+            expected = {step['id'] for step in self.route['transitions']}
+            if landmarks['frame_id'] != 'map' or set(corners) != expected:
+                raise ValueError('Fixed landmarks must be in map and match all route corner IDs')
+            for name, pose in corners.items():
+                if not isinstance(pose, list) or len(pose) != 3 or not all(
+                        isinstance(v, (int, float)) and math.isfinite(v) for v in pose):
+                    raise ValueError(f'Invalid map landmark {name}: expected [x, y, yaw_rad]')
+            self.fixed_corners = corners
+            if self.declare_parameter('use_fixed_start', False).value:
+                self.fixed_start = landmarks['start']
         self.tf = Buffer(); self.listener = TransformListener(self.tf, self)
         self.grid = None; self.map_received = 0.; self.traffic = {}
         self.last_tick = None;self.tick_dt = 0.
@@ -110,7 +127,7 @@ class TopologicalMission(Node):
     def check_center_goal(self, target):
         if self.center_costmap is None:
             raise ValueError('等待 Nav2 全局车心代价地图')
-        if not self.center_costmap.free(target, allow_unknown=True)[0]:
+        if not self.center_costmap.free(target, allow_unknown=self.fixed_corners is None)[0]:
             raise ValueError(f'车心目标 ({target[0]:.3f}, {target[1]:.3f}) 在全局代价地图中不可通行')
 
     def remember_rejection(self, target, reason):
@@ -169,7 +186,8 @@ class TopologicalMission(Node):
         return np.array([transform.translation.x, transform.translation.y]), yaw(transform.rotation)
 
     def ready(self):
-        return self.grid is not None and self.center_costmap is not None and ros_seconds(self)-self.map_received < 5 and self.nav_active and self.nav.server_is_ready() and bool(self.traffic)
+        map_current = self.fixed_corners is not None or ros_seconds(self)-self.map_received < 5
+        return self.grid is not None and self.center_costmap is not None and map_current and self.nav_active and self.nav.server_is_ready() and bool(self.traffic)
 
     def start(self, request, response):
         if self.phase != 'idle':
@@ -179,22 +197,23 @@ class TopologicalMission(Node):
         else:
             try:
                 position, angle = self.pose()
-                self.start_pose = [*position.tolist(), angle]
-                self.heading = angle
-                if self.trust_start:
+                self.start_pose = list(self.fixed_start) if self.fixed_start is not None else [*position.tolist(), angle]
+                self.heading = self.start_pose[2]
+                if self.fixed_corners is None and self.trust_start:
                     self.refresh_boundary_observations()
                     try:
                         self.associate_start_wall()
                     except ValueError:
                         pass  # Save START now. Retry the wall association when a right return arrives.
-                else:
+                elif self.fixed_corners is None:
                     points=self.grid.map_occupied
                     self.start_structure=points[np.linalg.norm(points-position,axis=1)<1.8].copy()
                     if len(self.start_structure)<10:
                         raise ValueError('Waiting for an observed start structure')
                 self.run_id = uuid.uuid4().hex[:8]
                 self.pending_replies.clear()
-                self.active = True; self.phase = 'running'; self.message = '沿已观测外边界推进'
+                self.active = True; self.phase = 'running'
+                self.message = '按固定地图地标导航' if self.fixed_corners is not None else '沿已观测外边界推进'
                 response.success = True
                 response.message = 'Topological lap started from the observed pose.'
                 self.get_logger().info('MISSION START '+json.dumps(self.start_pose))
@@ -256,13 +275,18 @@ class TopologicalMission(Node):
             marker.scale.x = .035; marker.color.g = .9; marker.color.a = 1.
             marker.points = [Point(x=float(p[0]), y=float(p[1]), z=.06) for p in positions]
             markers.markers.append(marker)
-        for index,p in enumerate(positions[:len(self.corners)+1]):
+        labels = ([(self.start_pose, 'START')] if self.start_pose is not None else [])
+        if self.fixed_corners is None:
+            labels.extend((item['pose'], item['id']) for item in self.corners)
+        else:
+            labels.extend((self.fixed_corners[step['id']], step['id']) for step in self.route['transitions'])
+        for index,(p, name) in enumerate(labels, start=int(self.start_pose is None)):
             marker=Marker();marker.header.frame_id='map';marker.ns='topology_label';marker.id=index
             marker.type=Marker.TEXT_VIEW_FACING;marker.action=Marker.ADD
             marker.pose.position.x=float(p[0]);marker.pose.position.y=float(p[1]);marker.pose.position.z=.22
             marker.pose.orientation.w=1.;marker.scale.z=.16
             marker.color.r=marker.color.g=marker.color.b=marker.color.a=1.
-            marker.text='START' if index==0 else self.corners[index-1]['id']
+            marker.text=name
             markers.markers.append(marker)
         if self.goal is not None:
             marker = Marker(); marker.header.frame_id = 'map'; marker.ns = 'observed_goal'
@@ -282,11 +306,16 @@ class TopologicalMission(Node):
         return request
 
     def navigate_mapped_corner(self):
-        return False
+        if self.fixed_corners is None:
+            return False
+        name = self.route['transitions'][len(self.corners)]['id']
+        x, y, heading = self.fixed_corners[name]
+        self.navigate([x, y], heading, 'corner')
+        return True
 
     def finish_semantic_goal(self, goal):
         if goal['kind'] == 'return':
-            if not self.trust_start:
+            if self.fixed_corners is None and not self.trust_start:
                 distances,_ = cKDTree(self.grid.map_occupied).query(self.start_structure)
                 self.return_structure_match = float(np.mean(distances < .18))
                 if self.return_structure_match < .6:
@@ -472,6 +501,9 @@ class TopologicalMission(Node):
                 return True
         return True
 
+    def return_due(self):
+        return len(self.corners) == len(self.route['transitions'])
+
     def step(self):
         if not self.active:
             return
@@ -510,7 +542,7 @@ class TopologicalMission(Node):
             return
         if not self.ready():
             raise ValueError('Waiting for map and navigation readiness')
-        if len(self.corners) == len(self.route['transitions']):
+        if self.return_due():
             target = self.start_pose[:2] if self.return_tree else self.nearby_destination(self.start_pose[:2])
             if target is None:
                 raise ValueError('等待起点附近出现可通行的替代目标')

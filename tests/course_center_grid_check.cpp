@@ -6,6 +6,7 @@
 #include "nav2_core/global_planner.hpp"
 #include "nav2_costmap_2d/costmap_2d_ros.hpp"
 #include "nav2_costmap_2d/footprint.hpp"
+#include "nav2_costmap_2d/obstacle_layer.hpp"
 #include "pluginlib/class_loader.hpp"
 
 namespace
@@ -13,6 +14,60 @@ namespace
 void require(bool ok, const char * message)
 {
   if (!ok) {throw std::runtime_error(message);}
+}
+
+void check_scoped_laser()
+{
+  using namespace nav2_costmap_2d;
+  auto cm = std::make_shared<Costmap2DROS>("scoped_laser_test");
+  cm->set_parameter(rclcpp::Parameter("plugins", std::vector<std::string>{}));
+  cm->on_configure(rclcpp_lifecycle::State());
+  auto layered = cm->getLayeredCostmap();
+  constexpr int width = 48;
+  layered->resizeMap(width, width, .125, 0, 0, false);
+  layered->setFootprint(makeFootprintFromRadius(.25));
+  auto map = layered->getCostmap();
+  pluginlib::ClassLoader<Layer> layers("nav2_costmap_2d", "nav2_costmap_2d::Layer");
+  auto layer = layers.createSharedInstance("tony_slam::ScopedObstacleLayer");
+  cm->declare_parameter("scoped.active_radius", 1.5);
+  cm->declare_parameter("scoped.upstream_inflation_radius", .125);
+  cm->declare_parameter("scoped.footprint_clearing_enabled", false);
+  layer->initialize(layered, "scoped", cm->getTfBuffer().get(), cm,
+      cm->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive));
+  auto input = std::dynamic_pointer_cast<ObstacleLayer>(layer);
+  require(bool(input), "must reuse Nav2 observation and clearing layer");
+  auto cycle = [&](int robot_x, int robot_y) {
+    double x, y, min_x = 1e6, min_y = 1e6, max_x = -1e6, max_y = -1e6;
+    map->mapToWorld(robot_x, robot_y, x, y);
+    layer->updateBounds(x, y, 0., &min_x, &min_y, &max_x, &max_y);
+    std::fill_n(map->getCharMap(), width * width, FREE_SPACE);
+    map->setCost(34, 12, LETHAL_OBSTACLE);  // upstream static obstacle
+    layer->updateCosts(*map, 0, 0, width, width);
+  };
+  input->setCost(19, 12, LETHAL_OBSTACLE);
+  input->setCost(23, 12, LETHAL_OBSTACLE);  // just inside 1.5 m
+  input->setCost(27, 12, LETHAL_OBSTACLE);
+  cycle(12, 12);
+  require(map->getCost(16, 12) == LETHAL_OBSTACLE, "lost inflation plus envelope");
+  require(map->getCost(24, 12) == LETHAL_OBSTACLE, "lost inclusive radius boundary");
+  require(map->getCost(25, 12) == FREE_SPACE, "inflation leaks outside scope");
+  require(map->getCost(23, 15) == LETHAL_OBSTACLE && map->getCost(24, 15) == FREE_SPACE,
+    "scope is not radial");
+  require(map->getCost(27, 12) == FREE_SPACE, "marked a distant laser return");
+  require(map->getCost(34, 12) == LETHAL_OBSTACLE, "erased an upstream static obstacle");
+  cycle(38, 12);
+  require(map->getCost(23, 12) == FREE_SPACE, "old overlay persisted outside disk");
+  require(map->getCost(27, 12) == FREE_SPACE, "old remote return resurfaced after driving closer");
+  cycle(12, 12);
+  require(map->getCost(23, 12) == FREE_SPACE, "old local return resurfaced after returning");
+  input->setCost(23, 12, LETHAL_OBSTACLE);
+  cycle(12, 12);
+  input->setCost(23, 12, FREE_SPACE);  // ray-cleared private layer
+  cycle(12, 12);
+  require(map->getCost(23, 12) == FREE_SPACE, "cleared observation persisted in master");
+  input.reset();
+  layer.reset();
+  cm->on_cleanup(rclcpp_lifecycle::State());
 }
 
 void check(bool allow_unknown)
@@ -151,6 +206,7 @@ int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
   try {
+    check_scoped_laser();
     check(false);
     check(true);
   } catch (const std::exception & e) {

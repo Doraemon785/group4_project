@@ -10,6 +10,7 @@ import socket
 import subprocess
 import threading
 import time
+import uuid
 from datetime import datetime
 from urllib.parse import urlparse
 
@@ -18,11 +19,12 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.executors import ExternalShutdownException
 from action_msgs.srv import CancelGoal
+from geometry_msgs.msg import PoseWithCovarianceStamped
 from lifecycle_msgs.srv import GetState
 from nav_msgs.msg import OccupancyGrid
 from rosgraph_msgs.msg import Clock
 from std_msgs.msg import String
-from std_srvs.srv import Trigger
+from std_srvs.srv import Empty, Trigger
 from .common import latched, publish_json, stamp_seconds
 
 STARTUP_TIMEOUT = 'Startup timed out; inspect generation log, then retry full reset.'
@@ -32,6 +34,7 @@ class TrafficSessionManager(Node):
     def __init__(self):
         super().__init__('traffic_session_manager')
         self.real = self.declare_parameter('real', False).value
+        self.fixed_field = self.real
         self.arguments = {}
         for name, default in [('gui', True), ('rviz', True), ('initial_stop', False),
                               ('gazebo_master_uri', 'http://127.0.0.1:11370')]:
@@ -55,6 +58,9 @@ class TrafficSessionManager(Node):
             self.arguments['domain_id'] = os.environ.get('ROS_DOMAIN_ID', '205')
             self.arguments['arm_execution'] = self.declare_parameter('arm_execution', 'sparse_jtc').value
             self.arguments['legacy_scene'] = str(self.declare_parameter('legacy_scene', False).value).lower()
+            surveyed = self.declare_parameter('use_surveyed_field', True).value
+            self.arguments['use_surveyed_field'] = str(surveyed).lower()
+            self.fixed_field = self.real or (surveyed and self.arguments['legacy_scene'] == 'false')
         elif self.topology:
             self.arguments['legacy_scene'] = str(self.declare_parameter('legacy_scene', False).value).lower()
         if self.real:
@@ -93,6 +99,14 @@ class TrafficSessionManager(Node):
         self.lifecycle_ready = False
         self.lifecycle_future = None
         self.next_lifecycle = 0.
+        self.localization_steps = ()
+        self.localization_future = None
+        self.calibration_token = None
+        if self.real and self.arguments['enable_motion'] == 'true':
+            self.calibration_request = self.create_publisher(String, '/course/native_turn_request', 1)
+            self.create_subscription(String, '/course/native_turn_result', self.on_calibration, 5)
+        else:
+            self.calibration_request = None
         self.start_time = time.monotonic()
         self.root = Path('/tmp/tony_traffic_sessions') / datetime.now().strftime('%Y%m%d-%H%M%S-%f')
         self.root.mkdir(parents=True)
@@ -104,6 +118,12 @@ class TrafficSessionManager(Node):
             # trajectories which the mission node may not own.
             self.cancel_arm = self.create_client(
                 CancelGoal, '/px100/arm_controller/follow_joint_trajectory/_action/cancel_goal')
+        if self.fixed_field:
+            self.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self.on_localized,
+                                     qos_profile_sensor_data)
+            self.amcl_state = self.create_client(GetState, '/amcl/get_state')
+            self.amcl_initialize = self.create_client(Empty, '/reinitialize_global_localization')
+            self.amcl_update = self.create_client(Empty, '/request_nomotion_update')
         if not self.real:
             self.create_subscription(Clock, '/clock', self.on_clock, qos_profile_sensor_data)
         self.create_subscription(OccupancyGrid, '/map', self.on_map, latched())
@@ -126,6 +146,11 @@ class TrafficSessionManager(Node):
             if message.info.width and message.info.height:
                 self.map_stamp = stamp_seconds(message.header.stamp)
                 self.observed['map'] = time.monotonic()
+
+    def on_localized(self, message):
+        if message.header.frame_id == 'map':
+            with self.lock:
+                self.observed['localized'] = time.monotonic()
 
     def on_traffic(self, message):
         with self.lock:
@@ -157,7 +182,7 @@ class TrafficSessionManager(Node):
         with self.lock:
             if json.loads(message.data).get('ready'):
                 self.observed['mission'] = time.monotonic()
-            elif self.real:
+            elif self.fixed_field:
                 self.observed.pop('mission', None)
 
     def report_ready(self):
@@ -169,17 +194,77 @@ class TrafficSessionManager(Node):
         with self.lock:
             self.observed['scenario'] = time.monotonic()
 
+    def advance_reset_localization(self):
+        if not self.localization_steps or self.map_stamp is None:
+            return
+        client, request = self.localization_steps[0]
+        if self.localization_future is None:
+            if client.service_is_ready():
+                self.localization_future = client.call_async(request)
+            return
+        if not self.localization_future.done():
+            return
+        future, self.localization_future = self.localization_future, None
+        try:
+            result = future.result()
+            if client is self.amcl_state and result.current_state.id != 3:
+                return
+        except Exception as error:
+            self.phase = 'error'
+            self.error = f'自动 AMCL 定位失败（{client.srv_name}）：{error}'
+            self.localization_steps = ()
+            return
+        self.localization_steps = self.localization_steps[1:]
+        if client is self.amcl_initialize:
+            self.get_logger().info(f'Test generation {self.generation}: AMCL particles reinitialized')
+        elif client is self.amcl_update:
+            self.get_logger().info(f'Test generation {self.generation}: AMCL stationary scan requested')
+
+    def on_calibration(self, message):
+        result = json.loads(message.data)
+        with self.lock:
+            if result.get('kind') == 'calibration' and result.get('token') == self.calibration_token:
+                self.calibration_token = None
+                self.get_logger().info(f"COURSE_GYRO_BIAS {result['gyro_bias']:+.6f} rad/s")
+
     def tick(self):
         with self.lock:
             now = time.monotonic()
-            if self.real:
-                # The course's readiness already includes SLAM, the live footprint,
+            if self.fixed_field:
+                # The course's readiness already includes AMCL TF, the live footprint,
                 # traffic and active Nav2. A duplicate lifecycle query can wait for
                 # a service endpoint from the previous generation indefinitely.
                 startup_timeout = self.phase == 'error' and self.error == STARTUP_TIMEOUT
-                if self.phase == 'starting' or startup_timeout:
-                    if now - self.observed.get('mission', -math.inf) < 3.:
+                if self.phase in ('starting', 'initial_pose') or startup_timeout:
+                    self.advance_reset_localization()
+                    if self.phase == 'error' and self.error != STARTUP_TIMEOUT:
+                        pass
+                    elif self.localization_steps:
+                        self.phase = 'initial_pose'
+                        self.error = ('等待 AMCL 从固定起点定位。' if self.real else
+                                      '课程复位：等待 AMCL 和固定地图就绪，随后自动全局定位。')
+                        if now - self.start_time > 90.:
+                            self.phase = 'error'
+                            self.error = '课程复位：等待自动 AMCL 定位服务超时。'
+                    elif self.calibration_token is not None:
+                        publish_json(self.calibration_request, dict(
+                            kind='calibration', token=self.calibration_token))
+                        self.error = '请保持底盘静止，正在校准陀螺仪零偏。'
+                        if now - self.start_time > 90.:
+                            self.phase = 'error'
+                            self.error = '陀螺仪零偏校准超时。'
+                    elif now - self.observed.get('mission', -math.inf) < 3.:
                         self.report_ready()
+                    elif self.map_stamp is not None and 'localized' not in self.observed:
+                        self.phase = 'initial_pose'
+                        self.error = ('等待 AMCL 从固定起点取得激光位姿。' if self.real else
+                                      '已请求 AMCL 全局定位，等待激光位姿。请在地图上核对粒子分布。'
+                                      if self.generation > 1 else
+                                      '等待 AMCL 定位。将车放入场内后启动全局定位，并在地图上核对粒子分布。')
+                    elif self.phase == 'initial_pose':
+                        self.start_time = now
+                        self.phase = 'starting'
+                        self.error = ''
                     elif not startup_timeout and now - self.start_time > 90.:
                         self.phase = 'error'
                         self.error = STARTUP_TIMEOUT
@@ -260,6 +345,15 @@ class TrafficSessionManager(Node):
             if self.lifecycle_future is not None:
                 self.lifecycle_future.cancel()
             self.lifecycle_future = None
+            if self.localization_future is not None:
+                self.localization_future.cancel()
+            self.localization_future = None
+            self.localization_steps = (
+                (self.amcl_state, GetState.Request()),
+                *(() if self.real else ((self.amcl_initialize, Empty.Request()),)),
+                (self.amcl_update, Empty.Request()),
+            ) if self.fixed_field and (self.real or self.generation > 1) else ()
+            self.calibration_token = uuid.uuid4().hex if self.calibration_request else None
             self.next_lifecycle = 0.
             self.start_time = time.monotonic()
             self.log_path = str(self.root / f'generation-{self.generation:04d}.log')

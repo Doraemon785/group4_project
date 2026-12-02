@@ -173,6 +173,7 @@ public:
 
 protected:
   using Goal = typename Action::Goal;
+  const Goal & sentGoal() const {return sent_;}
   virtual bool readGoal(Goal & goal) = 0;
   virtual void starting() {}
   virtual bool tracksUpdates() const {return false;}
@@ -296,7 +297,12 @@ class CourseComputePathToPose : public CourseAction<nav2_msgs::action::ComputePa
 public:
   CourseComputePathToPose(const std::string & name, const Config & config)
   : CourseAction(name, config, "compute_path_to_pose") {}
-  static BT::PortsList providedPorts() {return nav2_behavior_tree::ComputePathToPoseAction::providedPorts();}
+  static BT::PortsList providedPorts()
+  {
+    auto ports = nav2_behavior_tree::ComputePathToPoseAction::providedPorts();
+    ports.insert(BT::InputPort<bool>("exact_goal", false, "Preserve the requested pose inside the goal cell"));
+    return ports;
+  }
 private:
   bool readGoal(Goal & goal) override
   {
@@ -308,12 +314,27 @@ private:
   bool acceptedResult(const PlanResult & result) const override
   {
     return result.code == rclcpp_action::ResultCode::SUCCEEDED && result.result &&
-           !result.result->path.poses.empty();
+           !result.result->path.poses.empty() &&
+           (!getInput<bool>("exact_goal").value() ||
+           result.result->path.header.frame_id == sentGoal().goal.header.frame_id);
   }
   void setResult(const PlanResult * result) override
   {
     if (result && acceptedResult(*result)) {
-      setOutput("path", result->result->path);
+      auto path = result->result->path;
+      // GridBased plans to the centre of the requested cell, or returns the
+      // start pose if both poses share that cell. Keep the collision-checked
+      // grid path and finish inside that same cell at the vision target.
+      if (getInput<bool>("exact_goal").value()) {
+        auto end = sentGoal().goal;
+        end.header = path.header;
+        if (path.poses.back().pose.position == end.pose.position) {
+          path.poses.back() = end;
+        } else {
+          path.poses.push_back(end);
+        }
+      }
+      setOutput("path", path);
     } else {
       setOutput("path", nav_msgs::msg::Path{});
     }

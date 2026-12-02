@@ -23,4 +23,4 @@ manipulation:
   squeeze: 0.0215
   max_effort: 1.0
   lift: 0.05
-  velocity_scaling: 0.30
+  velocity_scaling: 0.45  # Shared MoveIt velocity and acceleration scaling.

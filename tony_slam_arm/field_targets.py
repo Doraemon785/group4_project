@@ -247,23 +247,27 @@ def _floor_square_candidates(gray, intrinsics, distortion, camera, side):
                 yield np.array([start, end, end+offset, start+offset]), .04
 
 
-def floor_squares(gray, depth, intrinsics, distortion, camera, side):
+def floor_squares(gray, depth, intrinsics, distortion, camera, side, *, strict=False, side_bounds=None):
     """Fit outlines in metres. Black tape can have invalid depth, so project its
     pixels onto the floor and require adjacent measured floor for confirmation.
     Returns (base centre, image corners) ordered by agreement with nominal size.
     """
     candidates = []
     origin = camera[:3, 3]
+    tolerance = (.10 if strict else .25) * side
+    minimum, maximum = side_bounds if side_bounds is not None else (side - tolerance, side + tolerance)
     for corners, penalty in _floor_square_candidates(gray, intrinsics, distortion, camera, side):
+        if strict and penalty:
+            continue
         center = corners.mean(axis=0)
         if not .15 < center[0] < 2.:
             continue
         edges = np.roll(corners, -1, axis=0) - corners
         lengths = np.linalg.norm(edges, axis=1)
-        if np.any(abs(lengths-side) > .25*side):
+        if np.any((lengths < minimum) | (lengths > maximum)):
             continue
         unit = edges / lengths[:, None]
-        if np.max(abs(np.sum(unit * np.roll(unit, 1, axis=0), axis=1))) > .28:
+        if np.max(abs(np.sum(unit * np.roll(unit, 1, axis=0), axis=1))) > (.18 if strict else .28):
             continue
         # Sample both sides of each edge. Either the inner or the outer
         # boundary of the tape may have supplied the contour.
@@ -278,9 +282,10 @@ def floor_squares(gray, depth, intrinsics, distortion, camera, side):
         levels = gray[v, u].astype(float)
         stripe = levels[1:4].min(axis=0)
         contrast = (levels[-1] - stripe > 20) & (levels[0] - stripe > 15) & (stripe < 90)
-        # Keep interrupted edges around an offset bowl. A solid black patch
-        # or a single tile seam does not have three tape-like sides.
-        if np.count_nonzero(contrast.mean(axis=1) >= .25) < 3 or contrast.mean() < .35:
+        # The bowl can hide one edge. Require three tape-like sides, even if
+        # some are only partially visible.
+        coverage = contrast.mean(axis=1)
+        if np.count_nonzero(coverage >= .25) < 3 or (not strict and contrast.mean() < .35):
             continue
         measured = depth[v[-1], u[-1]]
         floor_depth = optical[:, 2].reshape(5, 4, 11)[-1]

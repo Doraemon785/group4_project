@@ -1,0 +1,14 @@
+# Robot-centre goals in metres; yaw is the outgoing leg, in radians from map +X.
+# PGM columns increase rightwards and rows downwards; row 0 is the top edge.
+map: real_field.yaml
+frame_id: map
+# Physical start from the annotated image, registered to the saved map.
+# Used both for the AMCL seed and the course return goal.
+start: [0.365, -4.890, -3.108]
+corners:
+  northwest_corner: [-1.56, -5.26, -1.592]  # PGM col 18, row 110; head south
+  southwest_corner: [-1.64, -8.86, -0.034]  # PGM col 16, row 200; head east
+  southeast_corner: [0.84, -8.90, 1.615]    # PGM col 78, row 201; head north
+# Camera-only prior from the annotated RViz map. A live visual measurement
+# must confirm the worksite before it becomes a dock goal or keepout region.
+placement_view: {after_corner: southwest_corner, xy: [-0.36, -9.22]}

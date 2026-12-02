@@ -79,7 +79,11 @@ public:
         auto result = std::make_shared<typename Action::Result>();
         if constexpr (std::is_same_v<Action, Plan>) {
           result->path.header.frame_id = "map";
-          if (outcome != Outcome::empty_path) {result->path.poses.push_back(handle->get_goal()->goal);}
+          if (outcome != Outcome::empty_path) {
+            auto goal = handle->get_goal()->goal;
+            if (grid_goal) {goal.pose.position.x -= .012;}
+            result->path.poses.push_back(goal);
+          }
         } else if constexpr (std::is_same_v<Action, Follow>) {
           const auto & path = handle->get_goal()->path;
           last_endpoint_stamp = path.poses.empty() ? -1 : path.poses.back().header.stamp.sec;
@@ -92,6 +96,7 @@ public:
   std::atomic<Outcome> outcome{Outcome::succeed};
   std::atomic<int> cancel_requests{0};
   std::atomic<int> last_endpoint_stamp{-1};
+  std::atomic<bool> grid_goal{false};
 private:
   typename rclcpp_action::Server<Action>::SharedPtr server_;
   std::shared_ptr<rclcpp_action::ServerGoalHandle<Action>> active_;
@@ -240,6 +245,15 @@ int check(const std::string & plugin)
   require(controller.last_endpoint_stamp == 0, "real FollowPath did not request current TF");
   require(board->get<nav_msgs::msg::Path>("path").poses.back().header.stamp.sec == 123,
     "FollowPath altered the original global plan");
+  planner.grid_goal = true;
+  exercise(factory, board,
+    "<CourseComputePathToPose goal='{goal}' path='{path}' planner_id='GridBased' exact_goal='true'/>",
+    planner, Status::SUCCESS);
+  const auto exact = board->get<nav_msgs::msg::Path>("path");
+  require(exact.poses.size() == 2 &&
+    exact.poses.front().pose.position.x == goal.pose.position.x - .012 &&
+    exact.poses.back().pose == goal.pose, "precision goal was snapped to the grid centre");
+  planner.grid_goal = false;
   exercise(factory, board, "<CourseSpin spin_dist='.35' time_allowance='0'/>", spin, Status::SUCCESS);
   exercise(factory, board, "<CourseBackUp backup_dist='.1' backup_speed='.04' time_allowance='0'/>",
     backup, Status::SUCCESS);

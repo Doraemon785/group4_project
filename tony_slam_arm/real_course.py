@@ -17,6 +17,11 @@ CAMERA_REMAPS = [
     ('/dock_camera/depth/image_raw', '/course/hardware/depth_raw'),
 ]
 
+SIM_GIMBAL_CAMERA_REMAPS = [
+    (f'/camera/{topic}', f'/dock_camera/{topic}')
+    for topic in ('image_raw', 'camera_info', 'depth/image_raw')
+]
+
 
 def system_time(params):
     """Remove simulation time overrides inside nested ROS parameter files."""
@@ -42,8 +47,6 @@ def course_descriptions(share):
                 joint.remove(element)
     arm = yaml.safe_load((share / 'config/field_task.yaml').read_text())
     add_field_arm_states(semantic, arm['arm'])
-    waist = ET.SubElement(semantic, 'group', name='pick_waist')
-    ET.SubElement(waist, 'joint', name='waist')
     for joint in moving_gimbal_joints(robot):
         limit = arm['gimbal']['angle_limit']
         ET.SubElement(joint, 'limit', lower=str(-limit), upper=str(limit), effort='1',
@@ -96,7 +99,7 @@ def stack(share, motion, arm_view_params=''):
              remappings=[('joint_states', '/robot_joint_states')], output='screen'),
         Node(package='tony_slam', executable='arm_sparse_jtc.py',
              remappings=[('/arm_sparse_jtc/active', '/arm_debug/sequential_active')],
-             parameters=[{'use_sim_time': False, 'forward': motion}], output='screen'),
+             parameters=[{'use_sim_time': False, 'forward': motion, 'require_feedback': True}], output='screen'),
         Node(package='moveit_ros_move_group', executable='move_group', parameters=[
              {'use_sim_time': False, 'robot_description': planning,
               'robot_description_semantic': semantic, 'robot_description_kinematics': kinematics,

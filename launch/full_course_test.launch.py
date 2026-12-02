@@ -9,7 +9,7 @@ from launch_ros.parameter_descriptions import ParameterValue
 def generate_launch_description():
     defaults=dict(gui='true',rviz='true',gazebo_master_uri='http://127.0.0.1:11387',
                   scene_scale_x='1.0',scene_scale_y='1.0',scenario_enabled='true',autostart_mission='false',
-                  legacy_scene='false',arm_execution='sparse_jtc')
+                  legacy_scene='false',use_surveyed_field='true',arm_execution='sparse_jtc')
     params={key:ParameterValue(LaunchConfiguration(key),value_type=str if key in ('gazebo_master_uri','arm_execution')
             else float if key.startswith('scene_scale_') else bool) for key in defaults}
     params.update(topology=True,full_course=True)

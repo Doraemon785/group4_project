@@ -19,7 +19,11 @@ def _prepare_scene(context):
     share = Path(get_package_share_directory('tony_slam'))
     robot = ET.parse(share / 'urdf' / 'robot.urdf').getroot()
     world_override = LaunchConfiguration('world').perform(context)
-    field = None if world_override else yaml.safe_load((share / 'config/field_scene.yaml').read_text())
+    surveyed = IfCondition(LaunchConfiguration('use_surveyed_field')).evaluate(context)
+    if surveyed and world_override:
+        raise ValueError('A surveyed field must use its map-registered geometry')
+    scene_file = 'config/field/real_scene.yaml' if surveyed else 'config/field_scene.yaml'
+    field = None if world_override else yaml.safe_load((share / scene_file).read_text())
 
     dynamic = IfCondition(LaunchConfiguration('dynamic')).evaluate(context)
     mobile_arm = IfCondition(LaunchConfiguration('mobile_arm')).evaluate(context)
@@ -96,6 +100,7 @@ def _prepare_scene(context):
             kinematics['arm']['position_only_ik'] = False
             # The level pregrasp passes close to the chassis and the workpiece.
             ompl['arm']['longest_valid_segment_fraction'] = .001
+            ompl['pick_waist'] = dict(ompl['arm'])
             ompl['path_tolerance'] = .002
             semantic = ET.fromstring(descriptions['robot_description_semantic'])
             add_field_arm_states(semantic, arm)
@@ -124,7 +129,7 @@ def _prepare_scene(context):
                 {'use_sim_time':True,'trajectory_execution.allowed_start_tolerance':0. if field else .03,
                  **({'trajectory_execution.execution_duration_monitoring':False} if field else {})}],
                 remappings=[('joint_states','/robot_joint_states')],output='screen')]
-    if field and mobile_arm:
+    if field and mobile_arm and not surveyed:
         fixed_frame = ET.SubElement(robot, 'link', name='front_fixed_optical_frame')
         fixed_joint = ET.SubElement(robot, 'joint', name='front_fixed_camera_tf', type='fixed')
         ET.SubElement(fixed_joint, 'parent', link='base_link')
@@ -221,7 +226,6 @@ def _prepare_scene(context):
             camera.find('camera/image/width').text='320'
             camera.find('camera/image/height').text='240'
         if field and mobile_arm:
-            camera.find('plugin/frame_name').text = 'front_fixed_optical_frame'
             dock_camera = ET.parse(share/'gazebo/front_camera.sdf').getroot().find('sensor')
             dock_camera.set('name', 'dock_rgbd')
             dock_camera.find('pose').text = '.04515 .0325 .0495 0 0 0'
@@ -230,8 +234,12 @@ def _prepare_scene(context):
                 tag.text = tag.text.replace(':=/camera/', ':=/dock_camera/')
             dock_camera.find('plugin/ros/namespace').text = '/dock_camera'
             dock_camera.find('plugin').set('name', 'dock_camera_ros')
+            if not surveyed:
+                camera.find('plugin/frame_name').text = 'front_fixed_optical_frame'
+                model.find("link[@name='base_link']").append(camera)
             model.find("link[@name='pan_tilt_pitch_link']").append(dock_camera)
-        model.find("link[@name='base_link']").append(camera)
+        else:
+            model.find("link[@name='base_link']").append(camera)
         # Low caster sliding friction approximates a passive rolling ball.
         for collision in model.findall('link/collision'):
             if 'front_caster' in collision.get('name', ''):
@@ -252,6 +260,8 @@ def _prepare_scene(context):
     coords = [LaunchConfiguration(f'robot_{axis}').perform(context) or str(value)
               for axis, value in zip(('x', 'y', 'z'), defaults[:3])]
     scale = [float(LaunchConfiguration('scene_scale_'+axis).perform(context)) for axis in ('x','y')]
+    if surveyed and scale != [1., 1.]:
+        raise ValueError('The surveyed world and fixed map must both have unit scale')
     if not all(0.4 <= value <= 3.0 for value in scale):
         raise ValueError('Scene scales must lie between 0.4 and 3.0')
     coords[:2] = [str(float(value)*factor) for value,factor in zip(coords[:2],scale)]
@@ -323,7 +333,8 @@ def _prepare_scene(context):
     if world.find('gui') is None:
         gui = ET.SubElement(world, 'gui')
         camera = ET.SubElement(gui, 'camera', {'name': 'course_camera'})
-        ET.SubElement(camera, 'pose').text = ('0 -5.5 7 0 0.91 1.57079632679' if field
+        camera_y = -12.5 if surveyed else -5.5
+        ET.SubElement(camera, 'pose').text = (f'0 {camera_y} 7 0 0.91 1.57079632679' if field
                                               else '0 -8.5 10 0 0.85 1.57079632679')
         ET.SubElement(camera, 'view_controller').text = 'orbit'
     if traffic_test:
@@ -387,6 +398,7 @@ def _prepare_scene(context):
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument('use_surveyed_field', default_value='false'),
         DeclareLaunchArgument('world', default_value='', description='Optional SDF override for the default field'),
         DeclareLaunchArgument('robot_x', default_value=''),
         DeclareLaunchArgument('robot_y', default_value=''),

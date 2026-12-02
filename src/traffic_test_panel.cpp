@@ -208,10 +208,10 @@ public:
           self->session_ready_=phase=="ready";
           self->real_session_=data["real"].toBool();
           if(self->real_session_) {
-            self->reset_->setToolTip(QString::fromUtf8("直接复位当前课程。清除地图、路线、工位和交通记忆，舵机继续持位。"));
+            self->reset_->setToolTip(QString::fromUtf8("重新加载真实场地地图并清除任务状态。复位后自动启动 AMCL 全局定位，并请求静止激光更新。"));
           }
-          self->session_error_->setVisible(phase=="error" || self->reset_rejected_);
-          if(phase=="error") {
+          self->session_error_->setVisible(phase=="error" || phase=="initial_pose" || self->reset_rejected_);
+          if(phase=="error" || phase=="initial_pose") {
             self->resetting_=false;
             self->session_error_->setText(data["error"].toString());
           }

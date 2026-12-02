@@ -26,11 +26,17 @@ class SparseTrajectoryAdapter(Node):
     def __init__(self):
         super().__init__('arm_sparse_jtc')
         self.declare_parameter('forward', True)
+        self.require_feedback = self.declare_parameter('require_feedback', False).value
+        self.hardware_ready = not self.require_feedback
         group = ReentrantCallbackGroup()
         self.jtc = ActionClient(self, FollowJointTrajectory,
                                 '/px100/arm_controller/follow_joint_trajectory',
                                 callback_group=group)
         self.children = {}
+        self.interrupted = set()
+        if self.require_feedback:
+            self.create_subscription(Bool, '/arm_real/hardware_ready', self.on_hardware,
+                QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL), callback_group=group)
         self.busy_pub = self.create_publisher(
             Bool, '/arm_sparse_jtc/active',
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
@@ -38,6 +44,14 @@ class SparseTrajectoryAdapter(Node):
         self.server = ActionServer(
             self, FollowJointTrajectory, '/arm_sparse_jtc/follow_joint_trajectory',
             execute_callback=self.execute, cancel_callback=self.cancel, callback_group=group)
+
+    def on_hardware(self, message):
+        self.hardware_ready = message.data
+        if not message.data:
+            self.interrupted.update(self.children)
+            for child in tuple(self.children.values()):
+                if child is not None:
+                    child.cancel_goal_async()
 
     def cancel(self, handle):
         child = self.children.get(bytes(handle.goal_id.uuid))
@@ -55,6 +69,8 @@ class SparseTrajectoryAdapter(Node):
                 return FollowJointTrajectory.Result()
             if not self.get_parameter('forward').value:
                 raise RuntimeError('该真机调试会话仅观察和规划')
+            if not self.hardware_ready:
+                raise RuntimeError('ARM_FEEDBACK_INTERRUPTED: arm position interface unavailable')
             if not self.jtc.server_is_ready():
                 raise RuntimeError('JTC action server unavailable')
             goal = sparse_goal(handle.request)
@@ -65,9 +81,11 @@ class SparseTrajectoryAdapter(Node):
             if not child.accepted:
                 raise RuntimeError('JTC rejected the trajectory')
             self.children[key] = child
-            if handle.is_cancel_requested:
+            if handle.is_cancel_requested or key in self.interrupted:
                 child.cancel_goal_async()
             reply = await child.get_result_async()
+            if key in self.interrupted or not self.hardware_ready:
+                raise RuntimeError('ARM_FEEDBACK_INTERRUPTED: arm position interface stopped during trajectory')
             if reply.status == GoalStatus.STATUS_SUCCEEDED:
                 handle.succeed()
             elif reply.status == GoalStatus.STATUS_CANCELED and handle.is_cancel_requested:
@@ -85,6 +103,7 @@ class SparseTrajectoryAdapter(Node):
                                                 error_string=str(exc))
         finally:
             self.children.pop(key, None)
+            self.interrupted.discard(key)
             self.busy_pub.publish(Bool(data=bool(self.children)))
 
 

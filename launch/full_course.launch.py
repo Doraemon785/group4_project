@@ -1,6 +1,7 @@
-"""Online SLAM course with RGB-D workstations, physical pick/place and parking."""
+"""Full course with the surveyed field and AMCL, or the original online-mapping simulation."""
 from ctypes import c_float
 from pathlib import Path
+import os
 import xml.etree.ElementTree as ET
 import tempfile,yaml
 from ament_index_python.packages import get_package_share_directory
@@ -16,7 +17,7 @@ from launch_ros.parameter_descriptions import ParameterValue
 from tony_slam_arm.description import ARM_JOINTS
 from tony_slam_arm.geometry import CollisionModel,chassis_footprint
 from tony_slam_arm.dependencies import course_tf_environment
-from tony_slam_arm.real_course import CAMERA_REMAPS, stack, system_time
+from tony_slam_arm.real_course import CAMERA_REMAPS, SIM_GIMBAL_CAMERA_REMAPS, stack, system_time
 
 
 def setup(context):
@@ -25,6 +26,7 @@ def setup(context):
     motion = IfCondition(LaunchConfiguration('enable_motion')).evaluate(context)
     sim_time = not real
     legacy = IfCondition(LaunchConfiguration('legacy_scene')).evaluate(context)
+    fixed_field = real or (not legacy and IfCondition(LaunchConfiguration('use_surveyed_field')).evaluate(context))
     keepout = not legacy and IfCondition(LaunchConfiguration('mission')).evaluate(context)
     domain=int(LaunchConfiguration('domain_id').perform(context))
     if real:
@@ -43,10 +45,11 @@ def setup(context):
         raise ValueError('Full course is isolated to local domains 205/206')
     p=yaml.safe_load((share/'config/nav2_slam.yaml').read_text())
     cfg=yaml.safe_load((share/'config/full_course.yaml').read_text())
+    p['planner_server']['ros__parameters']['GridBased']['allow_unknown'] = False
     carry = cfg['manipulation']['carry_joints']
     if not legacy:
-        field_arm = yaml.safe_load((share/'config/field_task.yaml').read_text())['arm']
-        carry = field_arm['travel']
+        field_task = yaml.safe_load((share/'config/field_task.yaml').read_text())
+        carry = field_task['arm']['travel']
     positions = dict(zip(ARM_JOINTS, carry))
     positions.update(left_finger=.037,right_finger=-.037)
     poly,_=CollisionModel(share).filter_and_footprint(positions)
@@ -54,6 +57,24 @@ def setup(context):
         cost=p[name][name]['ros__parameters'];cost.pop('robot_radius',None)
         cost['footprint']=str((poly if legacy or name == 'global_costmap' else chassis_footprint()).round(6).tolist())
         cost['plugins']=(['static_layer'] if name=='global_costmap' else [])+['obstacle_layer']
+        if fixed_field and name == 'global_costmap':
+            cost['static_layer'].update(map_topic='/map', subscribe_to_updates=False,
+                                        footprint_clearing_enabled=False)
+            # Laser clearing applies to the obstacle layer. Max composition
+            # preserves occupied cells from the surveyed map.
+            cost['obstacle_layer']['combination_method'] = 1
+            cost['obstacle_layer']['scan']['inf_is_valid'] = True
+            if real:
+                preferences = (Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config'))
+                               / 'tony_slam' / 'lidar_mark_range')
+                try:
+                    marking_range = float(preferences.read_text())
+                except (OSError, ValueError):
+                    marking_range = None
+                if marking_range is not None and 0.5 <= marking_range <= 10.0:
+                    scan = cost['obstacle_layer']['scan']
+                    scan['obstacle_max_range'] = marking_range
+                    scan['raytrace_max_range'] = max(scan['raytrace_max_range'], marking_range + .5)
         if legacy:
             cost['plugins'].append('depth_layer')
         cost['plugins'].append('inflation_layer')
@@ -77,7 +98,17 @@ def setup(context):
             cost.setdefault('filters', []).insert(0, 'envelope_clearance')
             cost['envelope_clearance'] = {
                 'plugin': 'tony_slam::EnvelopeClearanceLayer',
-                'expand_into_unknown': real and p['planner_server']['ros__parameters']['GridBased']['allow_unknown']}
+                'expand_into_unknown': False}
+        if name == 'global_costmap' and fixed_field and not legacy:
+            # Static costs receive the normal inflation and full envelope first.
+            # The laser plugin raytraces separately, adds the same hard clearance
+            # only within the moving scope, and leaves the bowl filter unchanged.
+            cost['filters'].remove('envelope_clearance')
+            cost['plugins'] = ['static_layer', 'inflation_layer', 'envelope_clearance', 'obstacle_layer']
+            cost['obstacle_layer'].update(
+                plugin='tony_slam::ScopedObstacleLayer',
+                active_radius=float(field_task['navigation']['global_live_laser_radius']),
+                upstream_inflation_radius=inflation_radius)
         cost['depth_layer']={'plugin':'nav2_costmap_2d::VoxelLayer','enabled':True,'publish_voxel_map':True,
             'origin_z':0.,'z_resolution':.05,'z_voxels':16,'max_obstacle_height':.8,'mark_threshold':0,
             'observation_sources':'depth_mark depth_clear',
@@ -87,8 +118,6 @@ def setup(context):
             'depth_clear':{'topic':'/course/depth/obstacles','data_type':'PointCloud2',
                 'marking':False,'clearing':True,'min_obstacle_height':-10.,'max_obstacle_height':10.,
                 'raytrace_min_range':.05,'raytrace_max_range':3.5}}
-    if not real:
-        p['planner_server']['ros__parameters']['GridBased']['allow_unknown'] = False
     if not legacy:
         p['planner_server']['ros__parameters']['GridBased'].update(
             plugin='tony_slam/StrictSmac2D', tolerance=0.0)
@@ -101,16 +130,21 @@ def setup(context):
         controller['goal_checker_plugins'].append('return_goal_checker')
         controller['return_goal_checker'] = dict(controller['general_goal_checker'],
             plugin='nav2_controller::SimpleGoalChecker', stateful=False, yaw_goal_tolerance=0.01745329252)
+        controller['goal_checker_plugins'].append('pickup_handoff_goal_checker')
+        controller['pickup_handoff_goal_checker'] = dict(controller['return_goal_checker'],
+            stateful=True, xy_goal_tolerance=field_task['docking']['pick_handoff_position_tolerance'],
+            yaw_goal_tolerance=field_task['docking']['pick_handoff_yaw_tolerance'])
         controller['general_goal_checker'] = {'plugin':'nav2_controller::PositionGoalChecker',
                                               'xy_goal_tolerance':controller['general_goal_checker']['xy_goal_tolerance']}
         controller['failure_tolerance'] = 0.0
     follow=p['controller_server']['ros__parameters']['FollowPath'];follow['desired_linear_vel']=.12;follow['approach_velocity_scaling_dist']=.25
-    p['velocity_smoother']['ros__parameters']['max_velocity']=[.12,0.,.45]
+    p.pop('velocity_smoother', None)
     root=Path(tempfile.mkdtemp(prefix='tony_full_course_'));nav=root/'nav2.yaml'
     if real:
         system_time(p)
-        slam = yaml.safe_load((share/'config/slam_toolbox.yaml').read_text())['slam_toolbox']['ros__parameters']
-        follow.update(plugin='tony_slam::TimeCheckedRPP', slam_transform_stamp_lead=slam['transform_timeout'])
+    if fixed_field:
+        amcl = yaml.safe_load((share/'config/field/real_localization.yaml').read_text())['amcl']['ros__parameters']
+        follow.update(plugin='tony_slam::TimeCheckedRPP', localization_tf_stamp_lead=amcl['transform_tolerance'])
         bt = ET.parse(share/'config/field/station_navigation.xml')
         bt.find('.//CoursePathStillFree').set('allow_unknown', str(
             p['planner_server']['ros__parameters']['GridBased']['allow_unknown']).lower())
@@ -118,11 +152,22 @@ def setup(context):
         real_bt = root/'station_navigation.xml'
         bt.write(real_bt, encoding='unicode')
         p['bt_navigator']['ros__parameters']['default_nav_to_pose_bt_xml'] = str(real_bt)
+    if not legacy:
+        controller['controller_plugins'].append('PickupFollowPath')
+        controller['PickupFollowPath'] = dict(follow, desired_linear_vel=.065,
+            min_approach_linear_velocity=.018, rotate_to_heading_angular_vel=.20)
     return_bt = root/'return_to_start.xml'
+    pickup_handoff_bt = root/'pickup_handoff.xml'
     if not legacy:
         tree = ET.parse(p['bt_navigator']['ros__parameters']['default_nav_to_pose_bt_xml'])
         tree.find('.//CourseFollowPath').set('goal_checker_id', 'return_goal_checker')
         tree.write(return_bt, encoding='unicode')
+        pickup_follow = tree.find('.//CourseFollowPath')
+        pickup_follow.set('goal_checker_id', 'pickup_handoff_goal_checker')
+        pickup_follow.set('controller_id', 'PickupFollowPath')
+        for request in tree.findall('.//CourseComputePathToPose'):
+            request.set('exact_goal', 'true')
+        tree.write(pickup_handoff_bt, encoding='unicode')
     nav.write_text(yaml.safe_dump(p))
     rviz=yaml.safe_load((share/'rviz/traffic_test.rviz').read_text())
     # This entry has one task owner. Manual point navigation remains available
@@ -162,6 +207,11 @@ def setup(context):
     if real:
         rviz['Visualization Manager']['Tools'] = [t for t in rviz['Visualization Manager']['Tools']
                                                    if not t['Class'].startswith('tony_slam/')]
+    if fixed_field:
+        rviz['Visualization Manager']['Tools'].append({'Class': 'rviz_default_plugins/SetInitialPose',
+                                                       'Topic': {'Value': '/initialpose'}})
+        fixed_view = yaml.safe_load((share/'rviz/real_field.rviz').read_text())
+        displays[1:1] = fixed_view['Visualization Manager']['Displays']
     if keepout:
         displays.append({'Class': 'rviz_default_plugins/Map', 'Name': 'Global Bowl Keepout',
                          'Enabled': True, 'Alpha': .45, 'Color Scheme': 'costmap',
@@ -170,9 +220,9 @@ def setup(context):
     rviz_file=root/'full_course.rviz';rviz_file.write_text(yaml.safe_dump(rviz))
     args={k:LaunchConfiguration(k) for k in ['gui','rviz','map_view','scene_scale_x','scene_scale_y','gazebo_master_uri','robot_x','robot_y','robot_yaw']}
     args.update(mobile_arm='true',traffic_test='true',initial_stop='false',nav2_params=str(nav),
-                rviz_config=str(rviz_file),world=str(share/'gazebo/course_world.sdf') if legacy else '',
+                rviz_config=str(rviz_file),use_surveyed_field=str(fixed_field).lower(),world=str(share/'gazebo/course_world.sdf') if legacy else '',
                 stop_clear_seconds='0.5' if legacy else '0.0')
-    gazebo_args = {k:args[k] for k in ('gui','world','mobile_arm','traffic_test','initial_stop',
+    gazebo_args = {k:args[k] for k in ('gui','world','use_surveyed_field','mobile_arm','traffic_test','initial_stop',
                    'gazebo_master_uri','scene_scale_x','scene_scale_y','robot_x','robot_y','robot_yaw')}
     gazebo_args.update(dynamic='true', enable_imu='true', show_collisions='false', staged_arm_startup='true',
                        arm_execution=LaunchConfiguration('arm_execution'))
@@ -191,29 +241,35 @@ def setup(context):
                                    'GAZEBO_IP':'127.0.0.1', 'ROS_LOCALHOST_ONLY':'0',
                                    'FASTRTPS_DEFAULT_PROFILES_FILE':str(share/'config/field/startup_udp.xml')},
                    output='screen')
-    args.update(start_gazebo='false', real=str(real).lower(), enable_motion=str(motion).lower())
+    args.update(start_gazebo='false', real=str(real).lower(), enable_motion=str(motion).lower(),
+                sim_native_turn=str(not real and keepout).lower(), traffic_signals='false')
     if real:
         args['traffic_test'] = 'false'
+    station_camera_remaps = (CAMERA_REMAPS if real else
+                             SIM_GIMBAL_CAMERA_REMAPS if fixed_field else [])
     course_nodes = [
         IncludeLaunchDescription(PythonLaunchDescriptionSource(str(share/'launch/slam_navigation.launch.py')),launch_arguments=args.items()),
         Node(package='tony_slam',executable='course_rgbd.py',
-             parameters=[{'use_sim_time':sim_time,'field_task':not legacy,'real':real}],
-             remappings=CAMERA_REMAPS if real else [],output='screen'),
+             parameters=[{'use_sim_time':sim_time,'field_task':not legacy,'real':real,'surveyed_field':fixed_field}],
+             remappings=station_camera_remaps,output='screen'),
         Node(package='tony_slam',executable='course_manipulation.py',
              parameters=[{'use_sim_time':sim_time,'field_task':not legacy,'visual_grasp':keepout,
-                          'real':real,'enable_motion':motion if real else True}],output='screen'),
+                          'real':real,'surveyed_field':fixed_field,'enable_motion':motion if real else True}],output='screen'),
         *([Node(package='tony_slam',executable='course_gimbal.py',
-                parameters=[{'use_sim_time':sim_time,'real':real,'enable_motion':motion if real else True}],
+                parameters=[{'use_sim_time':sim_time,'real':real,'surveyed_field':fixed_field,'enable_motion':motion if real else True}],
                 remappings=CAMERA_REMAPS if real else [],output='screen')] if not legacy else []),
         Node(package='tony_slam',executable='full_course_mission.py',condition=IfCondition(LaunchConfiguration('mission')),parameters=[str(share/'config/topological_control.yaml'),
             {'route_file':str(share/'config'/('topological_route.yaml' if legacy else 'field_topological_route.yaml')),
              'tracking_tf_tolerance':p['local_costmap']['local_costmap']['ros__parameters']['transform_tolerance'],
-             'tracking_stamp_lead':slam['transform_timeout'] if real else 0.,
+             'tracking_stamp_lead':amcl['transform_tolerance'] if fixed_field else 0.,
+             'use_fixed_start':real,
+             'landmarks_file':str(share/'maps/real_field_landmarks.yaml') if fixed_field else '',
              'return_behavior_tree':str(return_bt) if not legacy else '',
+             'pickup_handoff_tree':str(pickup_handoff_bt) if not legacy else '',
              'arrival_xy_tolerance':p['controller_server']['ros__parameters']['general_goal_checker']['xy_goal_tolerance'],
              'global_footprint_padding':p['global_costmap']['global_costmap']['ros__parameters']['footprint_padding'],
              'autostart':False if real else ParameterValue(LaunchConfiguration('autostart'),value_type=bool),
-             'use_sim_time':sim_time,'real':real,'enable_motion':motion if real else True}],output='screen'),
+             'use_sim_time':sim_time,'real':real,'surveyed_field':fixed_field,'enable_motion':motion if real else True}],output='screen'),
         *([Node(package='tony_slam',executable='course_event_scheduler.py',parameters=[{'use_sim_time':True,
             'events_file':str(share/'config/course_events.yaml'),'world_file':str(share/'gazebo/course_world.sdf'),
             'scene_scale_x':ParameterValue(LaunchConfiguration('scene_scale_x'),value_type=float),
@@ -240,6 +296,6 @@ def setup(context):
 def generate_launch_description():
     defaults=dict(real='false',enable_motion='false',gui='true',rviz='true',map_view='true',autostart='false',events='true',domain_id='205',
         scene_scale_x='1.0',scene_scale_y='1.0',mission='true',robot_x='',robot_y='',robot_yaw='',
-        legacy_scene='false',arm_execution='sparse_jtc',gazebo_master_uri='http://127.0.0.1:11387',
+        legacy_scene='false',use_surveyed_field='true',arm_execution='sparse_jtc',gazebo_master_uri='http://127.0.0.1:11387',
         managed_child='false')
     return LaunchDescription([*[DeclareLaunchArgument(k,default_value=v) for k,v in defaults.items()],OpaqueFunction(function=setup)])
