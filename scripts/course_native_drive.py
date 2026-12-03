@@ -13,7 +13,8 @@ from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Imu
 from std_msgs.msg import String
 
-from measure_base_turn import gyro_sample, measure_turn
+from measure_base_turn import (HANDOFF_TURN_PID, HANDOFF_TURN_SETTLE_SECONDS, HANDOFF_TURN_TIMEOUT_SECONDS,
+                               HANDOFF_TURN_TOLERANCE_RAD, TurnTimeout, gyro_sample, measure_turn)
 
 
 class NativeDrive(Node):
@@ -24,6 +25,7 @@ class NativeDrive(Node):
         self.results = self.create_publisher(String, '/course/native_turn_result', 1)
         self.create_subscription(Twist, '/course/native_drive_cmd', self.drive, 1)
         self.create_subscription(String, '/course/native_turn_request', self.request, 1)
+        self.create_subscription(String, '/course/gyro_calibration_query', self.query_calibration, 1)
         self.worker = None
         self.token = None
         self.result = None
@@ -74,6 +76,11 @@ class NativeDrive(Node):
         self.results.publish(String(data=json.dumps(dict(
             token=token, gyro_bias=self.gyro_bias, kind='calibration'))))
 
+    def query_calibration(self, _):
+        # Read-only replay, never start collecting or interrupt a turn.
+        if self.calibration is None and self.last_calibration is not None and self.gyro_bias is not None:
+            self.publish_calibration(self.last_calibration)
+
 
     def now_seconds(self):
         return self.get_clock().now().nanoseconds / 1e9 if self.simulated else time.monotonic()
@@ -123,14 +130,25 @@ class NativeDrive(Node):
         self.worker.start()
 
     def turn(self, req):
+        handoff = req.get('kind') == 'handoff_align' and not self.simulated
+        gains = HANDOFF_TURN_PID if handoff else ((.8, .3, .1) if self.simulated else (8., 1., .5))
+        options = dict(gyro_pid_hold=True, gyro_settle_seconds=HANDOFF_TURN_SETTLE_SECONDS,
+                       timeout_seconds=HANDOFF_TURN_TIMEOUT_SECONDS,
+                       angle_tolerance_rad=HANDOFF_TURN_TOLERANCE_RAD) if handoff else {}
         try:
             zero, final, path = measure_turn(
-                req['turn_deg'], *([8., 1., .5] if not self.simulated else [.8, .3, .1]),
+                req['turn_deg'], *gains,
                 use_gyro=not self.simulated, gyro_bias=self.gyro_bias, canceled=lambda: self.cancel.is_set() or self.now_seconds() - self.last_request > .6,
                 report=self.get_logger().info, publisher=self.velocity,
                 native_hazard=None if self.simulated else lambda: self.hazard_sample,
-                simulation_clock=self.now_seconds if self.simulated else None)
+                simulation_clock=self.now_seconds if self.simulated else None, **options)
             result = dict(target_deg=req['turn_deg'], zero_deg=zero, final_deg=final, csv=path)
+            if handoff:
+                result.update(entry_deg=result.pop('zero_deg'), pid=gains, settle_seconds=HANDOFF_TURN_SETTLE_SECONDS)
+        except TurnTimeout as exc:
+            result = (dict(timed_out=True, target_deg=req['turn_deg'], final_deg=exc.final_deg,
+                           csv=exc.path, timeout_seconds=HANDOFF_TURN_TIMEOUT_SECONDS)
+                      if handoff else dict(error=str(exc)))
         except Exception as exc:
             result = dict(error=str(exc))
             if str(exc) in ('No fresh hazard', 'No fresh imu', 'No fresh odom'):

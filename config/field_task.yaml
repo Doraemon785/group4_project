@@ -12,6 +12,7 @@ gimbal:
   reprojection_limit: 1.5
 navigation:
   global_live_laser_radius: 0.5  # m from base_link; local sensing and bowl Keepout unchanged
+  local_laser_mark_range: 0.20  # m from lidar; raytrace clearing keeps its separate range.
 keepout:
   resolution: 0.02
   global_clearance: 0.05
@@ -19,6 +20,7 @@ docking:
   pick_distance: 0.344  # Leave room to level the open fingers before the workpiece face.
   approach_distance: 0.66
   inspection_distance: 0.62
+  pick_bowl_view_distance: 0.50  # m from chassis centre to bowl centre; observation only
   pickup_exit_clearance: 0.45
   position_tolerance: 0.050  # planar distance from the docking goal, pick and place
   center_pid: [0.8, 0.3, 0.1]
@@ -27,9 +29,19 @@ docking:
   pick_corner_search_seconds: 5.0  # stationary observation before each right turn
   pick_lookahead: 0.10  # distance ahead of the chassis projection on the selected face normal (m)
   place_lookahead: 0.10  # distance ahead of the chassis projection on the bowl approach line (m)
-  pick_straight_distance: 0.05  # keep the original final straight segment and handoff (m)
-  pick_handoff_position_tolerance: 0.02  # Nav2 arrival circle before the final straight segment (m)
-  pick_handoff_yaw_tolerance: 0.020943951023931952  # Nav2 arrival yaw tolerance (1.2 degrees)
+  pick_straight_distance: 0.05  # Approach standoff allowance (m); manipulation commands the actual insertion.
+  place_straight_distance: 0.10  # Added to place standoff and commanded after lowering/waist alignment.
+  pickup_view_xy_tolerance: 0.10
+  pickup_view_yaw_tolerance_deg: 30.0
+  return_xy_tolerance: 0.15
+  return_yaw_tolerance_deg: 10.0
+  pick_handoff_position_tolerance: 0.05  # Nav2 goal radius (m) in the full field course
+  pick_handoff_refresh_position_tolerance: 0.02  # Visual retargeting is independent of Nav2 arrival.
+  place_corner_turn_deg: 75.0  # Left turn at the southwest corner before surveying the bowl.
+  place_corner_down_tolerance_deg: 5.0  # Verify map-down heading before the relative left turn.
+  pick_handoff_yaw_tolerance: 0.020943951023931952  # Simulated handoff and final placement check (1.2 degrees)
+  pick_final_center_yaw_tolerance: 0.004363323129985824  # Real pickup final bearing to the observed workpiece centre (0.25 degrees)
+  pick_handoff_nav_yaw_tolerance: 0.17453292519943295  # Real Nav2 handoff (10 degrees); native gyro turn follows
   pick_handoff_refresh_period: 2.0  # seconds between position-only comparisons during Nav2 approach
   station_view_turn_trigger: 0.7853981633974483  # radians off the chassis front before camera search
   pick_max_speed: 0.035
@@ -46,6 +58,7 @@ arm:
   grasp_rise: 0.025  # TCP rises this far in base_link before the chassis starts insertion (m).
   grasp_rise_tolerance: 0.002  # Maximum measured TCP height error before chassis insertion (m).
   grasp_rise_scaling: 0.90  # MoveIt velocity/acceleration scaling for this lift only.
+  visual_waist_center_tolerance: 0.003  # Maximum observed stem-to-jaw midpoint error (m).
   grasp_tcp_offset: 0.010  # TCP stops this far before the stem centre.
   grasp_height_offset: 0.007
   pregrasp_plane_clearance: 0.003  # Planning buffer in front of the observed workpiece.

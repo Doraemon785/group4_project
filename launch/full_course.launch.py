@@ -1,7 +1,7 @@
 """Full course with the surveyed field and AMCL, or the original online-mapping simulation."""
 from ctypes import c_float
 from pathlib import Path
-import os
+import math,os
 import xml.etree.ElementTree as ET
 import tempfile,yaml
 from ament_index_python.packages import get_package_share_directory
@@ -57,6 +57,8 @@ def setup(context):
         cost=p[name][name]['ros__parameters'];cost.pop('robot_radius',None)
         cost['footprint']=str((poly if legacy or name == 'global_costmap' else chassis_footprint()).round(6).tolist())
         cost['plugins']=(['static_layer'] if name=='global_costmap' else [])+['obstacle_layer']
+        if not legacy and name == 'local_costmap':
+            cost['obstacle_layer']['scan']['obstacle_max_range'] = float(field_task['navigation']['local_laser_mark_range'])
         if fixed_field and name == 'global_costmap':
             cost['static_layer'].update(map_topic='/map', subscribe_to_updates=False,
                                         footprint_clearing_enabled=False)
@@ -126,14 +128,23 @@ def setup(context):
         p['bt_navigator']['ros__parameters']['default_nav_to_pose_bt_xml'] = str(
             share/'config/field/station_navigation.xml')
         controller = p['controller_server']['ros__parameters']
+        controller['general_goal_checker']['xy_goal_tolerance'] = field_task['docking']['pick_handoff_position_tolerance']
         controller['progress_checker'] = {'plugin':'tony_slam::CourseProgressChecker'}
-        controller['goal_checker_plugins'].append('return_goal_checker')
+        docking = field_task['docking']
+        controller['goal_checker_plugins'].extend(['return_goal_checker', 'pickup_view_goal_checker'])
         controller['return_goal_checker'] = dict(controller['general_goal_checker'],
-            plugin='nav2_controller::SimpleGoalChecker', stateful=False, yaw_goal_tolerance=0.01745329252)
+            plugin='nav2_controller::SimpleGoalChecker', stateful=False,
+            xy_goal_tolerance=docking['return_xy_tolerance'],
+            yaw_goal_tolerance=math.radians(docking['return_yaw_tolerance_deg']))
+        controller['pickup_view_goal_checker'] = dict(controller['return_goal_checker'],
+            xy_goal_tolerance=docking['pickup_view_xy_tolerance'],
+            yaw_goal_tolerance=math.radians(docking['pickup_view_yaw_tolerance_deg']))
+        # Both pickup and placement use pickup_handoff.xml and this checker.
         controller['goal_checker_plugins'].append('pickup_handoff_goal_checker')
         controller['pickup_handoff_goal_checker'] = dict(controller['return_goal_checker'],
             stateful=True, xy_goal_tolerance=field_task['docking']['pick_handoff_position_tolerance'],
-            yaw_goal_tolerance=field_task['docking']['pick_handoff_yaw_tolerance'])
+            yaw_goal_tolerance=field_task['docking'][
+                'pick_handoff_nav_yaw_tolerance' if real else 'pick_handoff_yaw_tolerance'])
         controller['general_goal_checker'] = {'plugin':'nav2_controller::PositionGoalChecker',
                                               'xy_goal_tolerance':controller['general_goal_checker']['xy_goal_tolerance']}
         controller['failure_tolerance'] = 0.0
@@ -157,12 +168,15 @@ def setup(context):
         controller['PickupFollowPath'] = dict(follow, desired_linear_vel=.065,
             min_approach_linear_velocity=.018, rotate_to_heading_angular_vel=.20)
     return_bt = root/'return_to_start.xml'
+    pickup_view_bt = root/'pickup_view.xml'
     pickup_handoff_bt = root/'pickup_handoff.xml'
     if not legacy:
         tree = ET.parse(p['bt_navigator']['ros__parameters']['default_nav_to_pose_bt_xml'])
         tree.find('.//CourseFollowPath').set('goal_checker_id', 'return_goal_checker')
         tree.write(return_bt, encoding='unicode')
         pickup_follow = tree.find('.//CourseFollowPath')
+        pickup_follow.set('goal_checker_id', 'pickup_view_goal_checker')
+        tree.write(pickup_view_bt, encoding='unicode')
         pickup_follow.set('goal_checker_id', 'pickup_handoff_goal_checker')
         pickup_follow.set('controller_id', 'PickupFollowPath')
         for request in tree.findall('.//CourseComputePathToPose'):
@@ -201,6 +215,10 @@ def setup(context):
         displays.append({'Class': 'rviz_default_plugins/Image', 'Name': 'Pickup Camera',
                          'Enabled': True, 'Topic': {'Value': '/course/grasp/image',
                                                      'Reliability Policy': 'Best Effort'}})
+        if real:
+            displays.append({'Class': 'rviz_default_plugins/Image', 'Name': 'Bowl Detection',
+                             'Enabled': True, 'Topic': {'Value': '/course/bowl/image',
+                                                        'Reliability Policy': 'Best Effort'}})
         displays.append({'Class':'rviz_default_plugins/MarkerArray','Name':'Field targets',
                          'Enabled':True,'Topic':{'Value':'/course/field_targets',
                                                  'Durability Policy':'Transient Local'}})
@@ -265,6 +283,7 @@ def setup(context):
              'use_fixed_start':real,
              'landmarks_file':str(share/'maps/real_field_landmarks.yaml') if fixed_field else '',
              'return_behavior_tree':str(return_bt) if not legacy else '',
+             'pickup_view_tree':str(pickup_view_bt) if not legacy else '',
              'pickup_handoff_tree':str(pickup_handoff_bt) if not legacy else '',
              'arrival_xy_tolerance':p['controller_server']['ros__parameters']['general_goal_checker']['xy_goal_tolerance'],
              'global_footprint_padding':p['global_costmap']['global_costmap']['ros__parameters']['footprint_padding'],

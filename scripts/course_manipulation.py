@@ -46,17 +46,101 @@ def jaw_station(observation, offset):
     midpoint = roots.mean(axis=0)
     axis = np.asarray(observation['tcp_axis'])
     length = (np.asarray(observation['tcp_origin']) - midpoint) @ axis + offset
-    return midpoint + length * axis
+    jaw = midpoint + length * axis
+    if observation.get('finger_source') == 'rgbd':
+        side = np.cross([0., 0., 1.], axis)
+        side /= np.linalg.norm(side)
+        left, right = [np.asarray(finger['points']) @ side for finger in observation['fingers']]
+        jaw += ((left.min() + right.max()) / 2 - jaw @ side) * side
+    return jaw
 
 
-def insertion_waist_delta(jaw, pivot, target_y):
-    """Rotate the grip station onto the stem's lane for a straight base +X insertion."""
-    x, y = (np.asarray(jaw) - pivot)[:2]
-    radius = math.hypot(x, y)
-    lateral = target_y - pivot[1]
-    if x <= 0 or abs(lateral) >= radius:
-        raise RuntimeError('物块超出腰关节可对正的前向范围')
-    return math.asin(lateral / radius) - math.atan2(y, x)
+def plan_waist_placement(bowl, payload, pivot, waist, limits):
+    """Find the closest waist angle that lets a forward-only move centre the load."""
+    arm = np.asarray(payload[:2]) - pivot[:2]
+    radius = np.linalg.norm(arm)
+    lateral = float(bowl[1] - pivot[1])
+    if radius <= 0. or abs(lateral) > radius:
+        raise ArmPlanUnavailable('置物碗中心超出腰轴可对准范围')
+    angle = math.atan2(arm[1], arm[0])
+    bearing = math.asin(lateral / radius)  # Keep the carried piece on the forward side of the waist.
+    lower, upper = limits
+    options = []
+    travel = float(bowl[0] - (pivot[0] + radius * math.cos(bearing)))
+    if travel > 0.:
+        candidate = waist + bearing - angle
+        for k in range(math.ceil((lower - candidate) / math.tau), math.floor((upper - candidate) / math.tau) + 1):
+            goal = candidate + k * math.tau
+            options.append((abs(goal - waist), goal))
+    if not options:
+        raise ArmPlanUnavailable('置物没有可用的腰轴角度与前插距离')
+    _, goal = min(options)
+    return goal, travel
+
+
+def straight_grasp_plan(center, rotation, jaw, observation, *, rise=0.):
+    """Predict the gap at the endpoint of the vertical rise and base +X motion."""
+    direction = np.asarray(observation['tcp_axis'])[:2]
+    alpha = math.atan2(direction[1], direction[0])
+    if direction[0] <= 1.e-9:
+        raise ArmPlanUnavailable('实测夹爪轴线不朝前')
+    delta = center[:2] - jaw[:2]
+    travel = float(delta @ direction / direction[0])
+    lateral_axis = np.array([-math.sin(alpha), math.cos(alpha), 0.])
+    depth_axis = np.array([math.cos(alpha), math.sin(alpha), 0.])
+    motion = np.array([travel, 0., rise])
+    left, right = [np.asarray(f['points']) + motion - center for f in observation['fingers']]
+    stem_axes = rotation.as_matrix()
+    half_sizes = np.asarray(WORKPIECE_PARTS[1][1]) / 2.
+    half_width = np.abs(lateral_axis @ stem_axes) @ half_sizes
+    half_depth = np.abs(depth_axis @ stem_axes) @ half_sizes
+    half_height = np.abs(stem_axes[2]) @ half_sizes
+    clearance = min((left @ lateral_axis).min(), (-right @ lateral_axis).min()) - half_width
+    left_depth, right_depth = left @ depth_axis, right @ depth_axis
+    depth_overlap = (min(half_depth, left_depth.max(), right_depth.max())
+                     - max(-half_depth, left_depth.min(), right_depth.min()))
+    height_overlap = (min(half_height, left[:, 2].max(), right[:, 2].max())
+                      - max(-half_height, left[:, 2].min(), right[:, 2].min()))
+    if (not np.isfinite([travel, clearance, height_overlap, depth_overlap]).all() or travel <= 0.
+            or min(clearance, height_overlap, depth_overlap) < 0.):
+        raise ArmPlanUnavailable(f'直行插入不可达：夹爪相对车头 {math.degrees(alpha):+.2f}°，'
+                                 f'前进量 {travel*1000:.1f} mm，夹指净空 {clearance*1000:.1f} mm，'
+                                 f'中柱进深重叠 {depth_overlap*1000:.1f} mm，'
+                                 f'抬升后中柱高度重叠 {height_overlap*1000:.1f} mm')
+    return travel, alpha, float(clearance)
+
+
+def plan_waist_insertion(center, rotation, observation, pivot, current, limits, *, offset, rise):
+    """Centre the jaws at the end of the unchanged rise and straight base motion."""
+    jaw = jaw_station(observation, offset)
+    arm = jaw[:2] - pivot[:2]
+    radius = np.linalg.norm(arm)
+    lateral = float(center[1] - pivot[1])
+    if radius <= 1.e-9 or abs(lateral) > radius:
+        raise ArmPlanUnavailable('物块中心超出腰轴对中范围')
+    bearing = math.asin(lateral / radius)
+    start = math.atan2(arm[1], arm[0])
+    lower, upper = limits
+    candidates = set()
+    for angle in (bearing, math.pi - bearing):
+        joint = current + angle - start
+        for k in range(math.ceil((lower-joint)/math.tau), math.floor((upper-joint)/math.tau)+1):
+            candidates.add(joint + k*math.tau)
+    failures = []
+    for goal in sorted(candidates, key=lambda q: (abs(q-current), q)):
+        turn = Rotation.from_euler('z', goal - current)
+        predicted = dict(tcp_axis=turn.apply(observation['tcp_axis']),
+                         fingers=[dict(points=turn.apply(np.asarray(f['points']) - pivot) + pivot)
+                                  for f in observation['fingers']])
+        try:
+            plan = straight_grasp_plan(center, rotation, turn.apply(jaw-pivot) + pivot,
+                                       predicted, rise=rise)
+        except ArmPlanUnavailable as error:
+            failures.append(str(error))
+        else:
+            return goal, plan
+    detail = '。' + '；'.join(failures) if failures else '：腰轴关节限位内无对中解'
+    raise ArmPlanUnavailable(f'找不到抬升 {rise*1000:.1f} mm 后可直行对中的腰姿{detail}')
 
 
 def hold_other_arm_axes(trajectory, state):
@@ -85,6 +169,10 @@ class RedockRequired(RuntimeError):
     pass
 
 
+class ArmPlanUnavailable(RuntimeError):
+    pass
+
+
 class ArmFeedbackInterrupted(RuntimeError):
     pass
 
@@ -101,8 +189,8 @@ def plan_field_cartesian(arm, joints, goal, phase, *, preview=False, scaling=Non
     service = '/course/preview_insertion' if preview else '/compute_cartesian_path'
     result = arm.call(GetCartesianPath, service, request)
     if result.error_code.val != 1 or result.fraction < 1.:
-        raise RuntimeError(f'{phase}: collision-free Cartesian path incomplete '
-                           f'({result.fraction:.1%}, code {result.error_code.val})')
+        raise ArmPlanUnavailable(f'{phase}: collision-free Cartesian path incomplete '
+                                 f'({result.fraction:.1%}, code {result.error_code.val})')
     return result.solution
 
 
@@ -172,11 +260,13 @@ class Manipulation(Node):
         self.pick_paths = None
         self.payload_rotation = None
         self.grasp_observation = None
+        self.rgbd_grasp_observation = None
         self.alignment = None
         self.pickup_prepared = False
         self.stow_id = None
         self.pick_retry_id = None
         self.pick_record = None
+        self.pick_realign_stamp = None
         self.tf=Buffer();self.listener=TransformListener(self.tf,self);self.joints=None;self.joint_time=0.;self.target=None;self.velocity=99.;self.odom_time=0.;self.map=None;self.map_time=0.
         self.contacts={'left':False,'right':False};self.contact_times={'left':0.,'right':0.};self.last_touch=0.;self.observation=None;self.observed_time=0.;self.payload=None;self.phase='ready';self.error='';self.request=None;self.busy=False;self.aborted=False
         self.pub=self.create_publisher(String,'/course/arm_state',latched());self.stop_pub=self.create_publisher(String,'/trajectory_execution_event',10)
@@ -187,6 +277,8 @@ class Manipulation(Node):
         if self.field:
             self.imu = None
             self.arm_model = CollisionModel(share, moving_gimbal=True)
+            waist = next(j for j in self.arm_model.joints if j.get('name') == 'waist').find('limit')
+            self.waist_limits = (float(waist.get('lower')), float(waist.get('upper')))
             forward = np.array([1., 0., 0.])
             self.finger_reach = (self.arm_model.forward_extent({}, forward, FINGERS)
                                  - self.arm_model.transforms({})[TCP][0, 3])
@@ -197,8 +289,7 @@ class Manipulation(Node):
         if self.visual_grasp:
             self.create_subscription(String, '/course/base_insert_done',
                 lambda msg: setattr(self, 'insert_ack', msg.data), 5)
-            self.create_subscription(String, '/course/grasp_observation',
-                lambda msg: setattr(self, 'grasp_observation', json.loads(msg.data)), 2)
+            self.create_subscription(String, '/course/grasp_observation', self.observe_grasp, 5)
         self.create_subscription(String,'/course/target',lambda m:setattr(self,'target',json.loads(m.data)),latched())
         self.create_subscription(String,'/course/observations',self.observed,5)
         self.create_subscription(OccupancyGrid,'/map',self.mapped,latched())
@@ -314,6 +405,7 @@ class Manipulation(Node):
             self.phase='failed';self.error='Payload contact lost while carrying'
         publish_json(self.pub,dict(phase=self.phase,busy=self.busy,error=self.error,payload_offset=self.payload,stow_id=self.stow_id,
             pick_retry_id=self.pick_retry_id,
+            pick_realign_stamp=self.pick_realign_stamp,
             target_stamp=(self.target or {}).get('stamp') if self.field else None,
             pick_record=self.pick_record,base_insert=self.insert_request,pickup_prepared=self.pickup_prepared,alignment=self.alignment,contact=self.contacts,
             ready=self.joints is not None and ros_seconds(self)-self.joint_time<.5 and
@@ -328,7 +420,9 @@ class Manipulation(Node):
         if op in ('pick','pick_from_current','prepare') and self.payload is not None:r.success=False
         if op=='place' and self.payload is None:r.success=False
         if op not in ('stow','prepare') and self.target is None:r.success=False
-        if r.success:self.request=op;self.phase='queued';self.error='';self.aborted=False
+        if r.success:
+            self.request=op;self.phase='queued';self.error='';self.aborted=False
+            self.pick_realign_stamp = None
         r.message='Queued '+op if r.success else 'Arm busy, target missing or payload state incompatible'
         if r.success and op == 'stow':
             self.stow_id = uuid4().hex
@@ -598,7 +692,7 @@ class Manipulation(Node):
         p.max_velocity_scaling_factor=self.cfg['velocity_scaling'];p.max_acceleration_scaling_factor=self.cfg['velocity_scaling']
         p.goal_constraints=[Constraints(joint_constraints=[JointConstraint(joint_name=n,position=float(v),tolerance_above=.002,tolerance_below=.002,weight=1.) for n,v in zip(['waist'] if waist_only else JOINTS,values,strict=True)])]
         plan=self.call(GetMotionPlan,'/plan_kinematic_path',req).motion_plan_response
-        if plan.error_code.val!=1:raise RuntimeError(f'{label}: planning failed {plan.error_code.val}')
+        if plan.error_code.val!=1:raise ArmPlanUnavailable(f'{label}: planning failed {plan.error_code.val}')
         if waist_only:
             hold_other_arm_axes(plan.trajectory, p.start_state.joint_state)
         return plan.trajectory
@@ -906,6 +1000,9 @@ class Manipulation(Node):
             self.confirm_grasp_height(goal.position.z)
             self.get_logger().info(f'Cartesian rise {rise*1000:.1f} mm completed; '
                                    f'requesting base advance {travel*1000:.1f} mm')
+        if self.real is True:
+            self.gimbal_move('observe_insert')
+            self.get_logger().info('Pickup camera confirmed looking down before base insertion')
         change = self.station_translation(travel, 'base_insert')
         center = change[:3, :3] @ center + change[:3, 3]
         rotation = Rotation.from_matrix(change[:3, :3]) * rotation
@@ -926,7 +1023,7 @@ class Manipulation(Node):
         normal = axes[:, np.argmax(abs(center @ axes))].copy()
         normal *= np.sign(center @ normal)
         if normal[0] <= 0:
-            raise RuntimeError('取物面不在底盘倒车可让开的方向')
+            raise ArmPlanUnavailable('取物面不在底盘倒车可让开的方向')
         joints = dict(zip(self.joints.name, self.joints.position))
         joints.update(zip(JOINTS, recipe['pregrasp_seed']))
         joints.update(left_finger=self.cfg['open'], right_finger=-self.cfg['open'])
@@ -964,6 +1061,12 @@ class Manipulation(Node):
         self.gimbal_move('restore_view')
         self.phase = 'vision_align'
         self.publish()
+        if self.real is True:
+            center, rotation, travel = self.visual_waist_servo(recipe)
+            # The base only acknowledges once stopped. Use the propagated
+            # target for lifting; do not require a second image before closing.
+            return self.base_insert(center, rotation, travel, support,
+                                    rise=recipe.get('grasp_rise', 0.))
         obs = self.fresh_jaw_observation()
         center = np.array(obs['center'])
         rotation = Rotation.from_euler('z', obs['yaw'])
@@ -973,13 +1076,16 @@ class Manipulation(Node):
         normal *= np.sign(center @ normal)
         self.set_front_boundary(center, normal, workpiece_front(center, rotation, normal))
         pivot = self.latest_transform('base_link', 'px100/shoulder_link')[:3, 3]
-        jaw = jaw_station(obs, recipe['grasp_tcp_offset'])
-        delta = insertion_waist_delta(jaw, pivot, center[1])
         current = self.joints.position[self.joints.name.index('waist')]
-        self.get_logger().info(f'Jaw centering: lateral={(center[1]-jaw[1])*1000:.1f} mm, '
-                               f'waist correction={math.degrees(delta):+.2f} deg')
-        if abs(delta) > 1.e-9:
-            self.arm([current + delta], 'vision_correct', waist_only=True)
+        rise = recipe.get('grasp_rise', 0.)
+        goal, (travel, alpha, clearance) = plan_waist_insertion(
+            center, rotation, obs, pivot, current, self.waist_limits,
+            offset=recipe['grasp_tcp_offset'], rise=rise)
+        self.get_logger().info(f'Stem insertion prediction: waist correction={math.degrees(goal-current):+.2f} deg, '
+                               f'rise={rise*1000:.1f} mm, advance={travel*1000:.1f} mm, '
+                               f'jaw yaw={math.degrees(alpha):+.2f} deg, clearance={clearance*1000:.1f} mm')
+        if goal != current:
+            self.arm([goal], 'vision_correct', waist_only=True)
         # The base stayed still. Keep the observed stem, even if a moving finger
         # now occludes it. Update both jaws from post-motion encoder feedback.
         finished = ros_seconds(self)
@@ -994,33 +1100,85 @@ class Manipulation(Node):
         tcp = frames[TCP]
         obs = dict(fingers=fingers, tcp_origin=tcp[:3,3], tcp_axis=tcp[:3,0])
         jaw = jaw_station(obs, recipe['grasp_tcp_offset'])
-        travel = float(center[0] - jaw[0])
-        # Intersect the straight insertion with the actual open aperture. A part
-        # outside both fingers cannot be centred by advancing the chassis.
-        lateral_axis = np.cross([0., 0., 1.], obs['tcp_axis'])
-        lateral_axis /= np.linalg.norm(lateral_axis)
-        stem = center - np.array([travel, 0., 0.])
-        left, right = [np.asarray(f['points']) for f in obs['fingers']]
-        half_stem = .5 * np.abs(lateral_axis @ rotation.as_matrix()) @ WORKPIECE_PARTS[1][1]
-        gap = min(((left-stem) @ lateral_axis).min(), ((stem-right) @ lateral_axis).min())
-        self.get_logger().info(f'Jaw centering readback: lateral={(center[1]-jaw[1])*1000:.1f} mm, '
-                               f'stem clearance={(gap-half_stem)*1000:.1f} mm, advance={travel:.3f} m')
-        if gap < half_stem:
-            raise RuntimeError('腰轴对正后，物块中柱仍在直行可插入的两指间隙之外')
-        rise = recipe.get('grasp_rise', 0.)
+        travel, alpha, clearance = straight_grasp_plan(center, rotation, jaw, obs, rise=rise)
+        final_jaw = jaw + np.array([travel, 0., rise])
+        lateral_error = (center - final_jaw) @ [-math.sin(alpha), math.cos(alpha), 0.]
+        stem_angle = math.degrees(math.acos(np.clip(
+            np.asarray(obs['tcp_axis']) @ rotation.as_matrix()[:, 2], -1., 1.)))
+        self.get_logger().info('Stem insertion readback: '
+                               f'final lateral={lateral_error*1000:+.1f} mm, '
+                               f'jaw-to-stem angle={stem_angle:.2f} deg, jaw-to-base yaw={math.degrees(alpha):+.2f} deg, '
+                               f'stem clearance after {rise*1000:.1f} mm rise={clearance*1000:.1f} mm, '
+                               f'advance={travel:.3f} m')
         if rise:
             return self.base_insert(center, rotation, travel, support, rise=rise)
         return self.base_insert(center, rotation, travel, support)
 
-    def fresh_jaw_observation(self):
+    def observe_grasp(self, message):
+        observation = json.loads(message.data)
+        if observation.get('finger_source') == 'rgbd':
+            self.rgbd_grasp_observation = observation
+        else:
+            self.grasp_observation = observation
+
+    def visual_waist_servo(self, recipe):
+        phase = 'vision_align'
+        rise = recipe.get('grasp_rise', 0.)
+        self.require_stationary()
+        self.phase = phase
+        self.publish()
+        self.get_logger().info(f'{phase}: waiting for fresh RGB-D tag and both fingers')
+        while True:
+            obs = self.fresh_jaw_observation(source='rgbd')
+            center = np.asarray(obs['center'])
+            rotation = Rotation.from_euler('z', obs['yaw'])
+            jaw = jaw_station(obs, recipe['grasp_tcp_offset'])
+            axis = np.asarray(obs['tcp_axis'][:2], dtype=float)
+            axis_length = np.linalg.norm(axis)
+            if axis_length <= 1.e-9:
+                raise ArmPlanUnavailable('视觉对中：夹爪没有水平进给分量')
+            axis = axis / axis_length
+            if axis[0] <= 1.e-9:
+                raise ArmPlanUnavailable('视觉对中：夹爪没有朝前')
+            side = np.array([-axis[1], axis[0]])
+            delta = center[:2] - jaw[:2]
+            advance = float(delta @ axis / axis[0])
+            error = (delta - [advance, 0.]) @ side
+            self.get_logger().info(f'{phase}: image lateral={error*1000:+.1f} mm, '
+                                   f'advance={advance*1000:.1f} mm, stamp={obs["stamp"]:.6f}')
+            self.apply([self.field_object(center, rotation)])
+            axes = rotation.as_matrix()[:, :2]
+            normal = axes[:, np.argmax(abs(center @ axes))].copy()
+            normal *= np.sign(center @ normal)
+            self.set_front_boundary(center, normal, workpiece_front(center, rotation, normal))
+            if abs(error) <= recipe['visual_waist_center_tolerance']:
+                travel, _, _ = straight_grasp_plan(center, rotation, jaw, obs, rise=rise)
+                return center, rotation, travel
+            pivot = self.latest_transform('base_link', 'px100/shoulder_link')[:3, 3]
+            current = self.joints.position[self.joints.name.index('waist')]
+            goal, _ = plan_waist_insertion(center, rotation, obs, pivot, current,
+                                          self.waist_limits, offset=recipe['grasp_tcp_offset'], rise=rise)
+            correction = goal - current
+            # Use bounded corrections with the active MoveIt collision scene.
+            goal = current + float(np.clip(correction, -math.radians(2.), math.radians(2.)))
+            if not self.waist_limits[0] <= goal <= self.waist_limits[1]:
+                raise ArmPlanUnavailable('视觉对中：腰轴修正超过关节限位')
+            self.get_logger().info(f'{phase}: commanding waist {math.degrees(goal-current):+.2f} deg')
+            self.arm([goal], 'vision_correct', waist_only=True)
+            finished = ros_seconds(self)
+            self.until(lambda: self.joint_time > finished)
+            self.phase = phase
+            self.publish()
+
+    def fresh_jaw_observation(self, *, source='tf'):
         after = ros_seconds(self)
         def matched():
-            obs = self.grasp_observation
+            obs = self.rgbd_grasp_observation if source == 'rgbd' else self.grasp_observation
             return (obs and obs['stamp'] > after and obs['frame'] == 'base_link'
-                    and obs.get('finger_source') == 'tf'
+                    and obs.get('finger_source') == source
                     and [f['link'] for f in obs['fingers']] == list(FINGER_LINKS))
         self.until(matched)
-        return self.grasp_observation
+        return self.rgbd_grasp_observation if source == 'rgbd' else self.grasp_observation
 
     def gimbal_move(self, operation):
         result = self.call(Trigger, '/course/gimbal/' + operation, Trigger.Request())
@@ -1103,6 +1261,120 @@ class Manipulation(Node):
         metrics['travel'] = float(travel)
         return p, rot, metrics
 
+    def handoff_unreachable_pick(self, error, recipe):
+        if not self.target.get('local_pick_realign'):
+            raise error
+        stamp = self.target['stamp']
+        self.error = f'目标不可达：{error}'
+        self.get_logger().warning(self.error)
+        self.release_front_boundary()
+        # Do not rotate the chassis with the open gripper extended at the workpiece.
+        self.gimbal_move('park_pick')
+        while True:
+            try:
+                self.arm(recipe['travel'], 'pickup_retry_stow')
+                break
+            except ArmPlanUnavailable as stow_error:
+                self.error = f'目标不可达，等待安全收臂：{stow_error}'
+                self.publish()
+        self.gimbal_move('restore_view')
+        self.pick_realign_stamp = stamp
+        raise RedockRequired(f'目标不可达：{error}') from error
+
+    def lower_placement(self, center):
+        self.require_stationary()
+        record = self.pick_record
+        self.arm(record['lifted'], 'preplace')
+        grasp = JointState(name=JOINTS, position=record['grasp'])
+        ready = self.fk(grasp)
+        quat = ready.orientation
+        rotation = Rotation.from_quat([quat.x, quat.y, quat.z, quat.w])
+        offset = rotation.apply(self.payload)
+        pivot = self.latest_transform('base_link', 'px100/shoulder_link')[:3, 3]
+        point = np.array([ready.position.x, ready.position.y, ready.position.z])
+        radial = point[:2] - pivot[:2]
+        radius = np.linalg.norm(radial)
+        if radius <= 1.e-9:
+            raise ArmPlanUnavailable('取物记录的夹爪位置没有可用的径向')
+        radial /= radius
+        # Preserve the existing lowered pose selection and waist correction.
+        candidates = []
+        lead = self.field['docking']['place_straight_distance']
+        for retreat in np.linspace(0., lead * 2., 11):
+            wrist = point - np.r_[retreat * radial, 0.]
+            try:
+                _, advance = plan_waist_placement(center, wrist + offset, pivot,
+                                                  record['grasp'][0], self.waist_limits)
+            except ArmPlanUnavailable:
+                continue
+            candidates.append((abs(advance - lead), retreat, wrist))
+        for _, _, wrist in sorted(candidates, key=lambda item: item[:2]):
+            ready.position.x, ready.position.y, ready.position.z = map(float, wrist)
+            try:
+                self.cartesian_arm(ready, 'placing')
+                break
+            except ArmPlanUnavailable:
+                continue
+        else:
+            raise ArmPlanUnavailable('置物没有可达且可向前插入的落臂位姿')
+        finished = ros_seconds(self)
+        self.until(lambda: self.joint_time > finished)
+        if self.real is True and self.visual_grasp is True:
+            return  # The real waist command is computed from a new bowl image below.
+        def payload_position():
+            frame = self.arm_model.transforms(dict(zip(self.joints.name, self.joints.position)))[TCP]
+            return (frame @ [*self.payload, 1.])[:3]
+        waist = self.joints.position[self.joints.name.index('waist')]
+        goal, _ = plan_waist_placement(center, payload_position(), pivot, waist, self.waist_limits)
+        if abs(goal - waist) > 1.e-9:
+            self.arm([goal], 'place_waist', waist_only=True)
+            finished = ros_seconds(self)
+            self.until(lambda: self.joint_time > finished)
+
+    def fresh_place_center(self):
+        after = ros_seconds(self)
+        station = np.asarray(self.target['objects']['bowl']['position'])
+        def detected():
+            obs = self.observation or {}
+            bowl = obs.get('objects', {}).get('bowl')
+            return (obs.get('frame') == 'odom' and obs['stamp'] > after and bowl is not None
+                    and np.isfinite(bowl['position']).all()
+                    and np.linalg.norm(np.asarray(bowl['position'][:2]) - station[:2])
+                    < self.field['bowl']['diameter'])
+        self.until(detected)
+        point = self.observation['objects']['bowl']['position']
+        return (self.latest_transform('base_link', 'odom') @ [*point, 1.])[:3]
+
+    def align_place_waist(self, support):
+        self.require_stationary()
+        self.phase = 'place_vision_align'
+        self.publish()
+        self.gimbal_move('observe_place')
+        tolerance = self.field['arm']['visual_waist_center_tolerance']
+        while True:
+            center = self.fresh_place_center()
+            # The bowl centre comes from RGB-D. The carried item is referenced
+            # to the actual gripper pose and its recorded offset from pickup.
+            joints = dict(zip(self.joints.name, self.joints.position))
+            frames = self.arm_model.transforms(joints)
+            payload = (frames[TCP] @ [*self.payload, 1.])[:3]
+            error = center[1] - payload[1]  # Forward travel preserves base-frame Y.
+            point = support.primitive_poses[0].position
+            point.x, point.y = map(float, center[:2])
+            self.apply([support])
+            self.get_logger().info(f'place_vision_align: bowl-to-payload lateral={error*1000:+.1f} mm')
+            if abs(error) <= tolerance:
+                return
+            current = joints['waist']
+            pivot = frames['px100/shoulder_link'][:3, 3]
+            goal, _ = plan_waist_placement(center, payload, pivot, current, self.waist_limits)
+            delta = float(np.clip(goal-current, -math.radians(2.), math.radians(2.)))
+            self.arm([current+delta], 'place_waist', waist_only=True)
+            finished = ros_seconds(self)
+            self.until(lambda: self.joint_time > finished)
+            self.phase = 'place_vision_align'
+            self.publish()
+
     def run_field(self, op):
         from_current = op == 'pick_from_current'
         if from_current:
@@ -1149,13 +1421,21 @@ class Manipulation(Node):
             heading = target['yaw'] + math.atan2(transform[1, 0], transform[0, 0])
             rotation = Rotation.from_euler('z', heading)
             if self.surveyed_field and visual_pick and not from_current:
-                center, rotation = self.retreat_for_preset(center, rotation, support, recipe)
+                try:
+                    center, rotation = self.retreat_for_preset(center, rotation, support, recipe)
+                except ArmPlanUnavailable as error:
+                    self.handoff_unreachable_pick(error, recipe)
             self.apply([self.field_object(center, rotation)])
             if self.surveyed_field or not from_current:
                 self.grip(self.cfg['open'])
             self.alignment = None
             if visual_pick:
-                center, rotation = self.visual_pickup(center, rotation, recipe, support, from_current=from_current)
+                try:
+                    center, rotation = self.visual_pickup(center, rotation, recipe, support, from_current=from_current)
+                except ArmPlanUnavailable as error:
+                    if not self.surveyed_field:
+                        raise
+                    self.handoff_unreachable_pick(error, recipe)
             else:
                 yaw, approach, grasp, normal, front = self.grasp_poses(
                     center, recipe, self.field_up(), rotation)
@@ -1199,17 +1479,10 @@ class Manipulation(Node):
                 self.gimbal_move('home')
             self.phase = 'carrying'
         else:
-            carry_path, lift_path = self.pick_paths
-            for path, phase in ((carry_path, 'preplace'), (lift_path, 'placing')):
-                self.phase = phase
-                self.publish()
-                replay = reverse_arm_trajectory(path)
-                try:
-                    self.execute_arm(replay, phase)
-                except ArmFeedbackInterrupted:
-                    endpoint = replay.joint_trajectory
-                    final = dict(zip(endpoint.joint_names, endpoint.points[-1].positions, strict=True))
-                    self.arm([final[name] for name in JOINTS], phase)
+            self.lower_placement(center)
+            if self.real is True and self.visual_grasp is True:
+                self.align_place_waist(support)
+            advance = self.station_translation(self.field['docking']['place_straight_distance'], 'place_insert')
             self.grip(self.cfg['open'], effort=recipe['opening_effort'])
             # Freeze the released object's pose before the chassis retreats.
             # MoveIt's planning frame moves with the base on this robot.
@@ -1223,7 +1496,7 @@ class Manipulation(Node):
             self.pick_record = self.pick_paths = self.payload_rotation = None
             change = self.station_translation(-recipe['release_retreat_distance'], 'release_retreat')
             p = support.primitive_poses[0].position
-            p.x, p.y, p.z = map(float, change[:3, :3] @ [p.x,p.y,p.z] + change[:3, 3])
+            p.x, p.y, p.z = map(float, (change @ advance @ [p.x,p.y,p.z,1.])[:3])
             piece = self.field_object(change[:3, :3] @ released_center + change[:3, 3],
                                       Rotation.from_matrix(change[:3, :3]) * released_rotation)
             self.apply([support, piece, self.surrounding_walls()])

@@ -13,6 +13,20 @@ from sensor_msgs.msg import Imu
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import qos_profile_sensor_data
 
+DEFAULT_GYRO_SETTLE_SECONDS = .4
+DEFAULT_TURN_TOLERANCE_RAD = .00192688435
+HANDOFF_TURN_PID = (1., .03, .051)
+HANDOFF_TURN_SETTLE_SECONDS = 3.
+HANDOFF_TURN_TIMEOUT_SECONDS = 8.
+HANDOFF_TURN_TOLERANCE_RAD = math.radians(.2)
+
+
+class TurnTimeout(RuntimeError):
+    def __init__(self, final_deg, path):
+        super().__init__('转向或停稳测量超时')
+        self.final_deg = final_deg
+        self.path = path
+
 
 class GyroAngle:
     """Bias-corrected trapezoidal integration in IMU header time."""
@@ -44,13 +58,24 @@ def gyro_sample(msg):
 
 def measure_turn(target_deg=7.2, kp=.8, ki=.3, kd=.1, canceled=lambda: False, report=print,
                  *, publisher=None, simulation_clock=None, use_gyro=False, angle_report=None, odom_rate_control=False, gyro_bias=None,
-                 native_hazard=None):
-    if not all(math.isfinite(v) for v in (target_deg, kp, ki, kd)) or target_deg == 0:
+                 native_hazard=None, gyro_settle_seconds=DEFAULT_GYRO_SETTLE_SECONDS,
+                 gyro_pid_hold=False, timeout_seconds=None, angle_tolerance_rad=DEFAULT_TURN_TOLERANCE_RAD):
+    """Return the angle on first entering tolerance, the settled angle, and the CSV path."""
+    if (not all(math.isfinite(v) for v in (target_deg, kp, ki, kd))
+            or (target_deg == 0 and not gyro_pid_hold)):
         raise ValueError('请输入有效的角度和 PID')
     if min(kp, ki, kd) < 0:
         raise ValueError('PID 增益必须大于等于零')
     if odom_rate_control and not use_gyro:
         raise ValueError('里程计积分对照模式需要陀螺仪读回')
+    if gyro_pid_hold and (not use_gyro or odom_rate_control):
+        raise ValueError('持续 PID 停稳仅适用于陀螺仪闭环')
+    if not math.isfinite(gyro_settle_seconds) or gyro_settle_seconds <= 0:
+        raise ValueError('停稳持续时间必须为正数')
+    if timeout_seconds is not None and (not math.isfinite(timeout_seconds) or timeout_seconds <= 0):
+        raise ValueError('转向总时限必须为正数')
+    if not math.isfinite(angle_tolerance_rad) or angle_tolerance_rad <= 0:
+        raise ValueError('转向角度容限必须为正数')
     simulated = simulation_clock is not None
     now_seconds = simulation_clock if simulated else time.monotonic
     if not simulated:
@@ -104,15 +129,19 @@ def measure_turn(target_deg=7.2, kp=.8, ki=.3, kd=.1, canceled=lambda: False, re
         start = now_seconds()
         previous_yaw = None
         angle = 0.0
-        stop = None
+        first_in_range = None
         integral = 0.0
         last_sample = None
         settled_since = None
+        turn_timeout = max(12., 10. + 2 * math.radians(abs(target_deg)) / .2)
+        extra_settle = (gyro_settle_seconds if gyro_pid_hold else
+                        max(0., gyro_settle_seconds - DEFAULT_GYRO_SETTLE_SECONDS))
         with open(path, 'x') as output:
             writer = csv.writer(output)
             writer.writerow(['elapsed_s', 'imu_stamp_ns' if use_gyro and not odom_rate_control else 'odom_stamp_ns',
                              'turn_deg', 'measured_rad_s', 'cmd_rad_s'] +
-                            (['gyro_turn_deg'] if odom_rate_control else []))
+                            (['gyro_turn_deg'] if odom_rate_control else []) +
+                            ['odom_angular_rad_s', 'angle_in_range', 'settled_for_s'])
             while True:
                 executor.spin_once(timeout_sec=.04)
                 if canceled():
@@ -137,8 +166,13 @@ def measure_turn(target_deg=7.2, kp=.8, ki=.3, kd=.1, canceled=lambda: False, re
                 if node.count_publishers('/cmd_vel') != 1 or not publisher.get_subscription_count():
                     raise RuntimeError('Base command channel unavailable or shared')
                 odom = latest['odom'][1]
-                if now-start > max(12., 10. + 2 * math.radians(abs(target_deg)) / .2):
-                    raise RuntimeError('转向或停稳测量超时')
+                if timeout_seconds is not None:
+                    expired = now - start >= timeout_seconds
+                else:
+                    expired = now - start > turn_timeout + (
+                        extra_settle if use_gyro and first_in_range is not None else 0.)
+                if expired:
+                    raise TurnTimeout(math.degrees(gyro_angle if odom_rate_control else angle), path)
                 if use_gyro and not started and abs(odom.twist.twist.linear.x) + abs(odom.twist.twist.angular.z) > .01:
                     raise RuntimeError('转向前底盘未停稳')
                 if odom_rate_control:
@@ -178,12 +212,30 @@ def measure_turn(target_deg=7.2, kp=.8, ki=.3, kd=.1, canceled=lambda: False, re
                     previous_yaw = yaw
                     rate = odom.twist.twist.angular.z
                 error = math.radians(target_deg) - angle
-                if stop is None and abs(error) <= .00192688435:
-                    stop = now
-                    zero_deg = math.degrees(angle)
-                    report(f'首次发零速 {zero_deg:+.3f}°，正在测量停稳角度')
+                in_range = abs(error) <= angle_tolerance_rad
+                if first_in_range is None and in_range:
+                    first_in_range = now
+                    entry_deg = math.degrees(angle)
+                    if gyro_pid_hold:
+                        report(f'首次进入目标范围 {entry_deg:+.3f}°，PID 保持闭环，等待连续停稳 {gyro_settle_seconds:g} 秒')
+                    elif use_gyro:
+                        report(f'首次发零速 {entry_deg:+.3f}°，等待连续停稳 {gyro_settle_seconds:g} 秒')
+                    else:
+                        report(f'首次发零速 {entry_deg:+.3f}°，正在测量停稳角度')
+                done = False
+                if first_in_range is not None:
+                    if use_gyro:
+                        still = abs(odom.twist.twist.angular.z) <= .01
+                        if not still or (gyro_pid_hold and not in_range):
+                            settled_since = None
+                        elif settled_since is None:
+                            settled_since = now
+                        else:
+                            done = now - settled_since >= gyro_settle_seconds
+                    else:
+                        done = now-first_in_range >= 2 and abs(rate) < .002
                 cmd = Twist()
-                if stop is None:
+                if not done and (first_in_range is None or gyro_pid_hold):
                     proposed_integral = integral + error * dt
                     requested = kp * error + ki * proposed_integral - kd * rate
                     if abs(requested) <= .2 or requested * error < 0:
@@ -191,18 +243,14 @@ def measure_turn(target_deg=7.2, kp=.8, ki=.3, kd=.1, canceled=lambda: False, re
                     cmd.angular.z = max(-.2, min(.2, kp * error + ki * integral - kd * rate))
                 publisher.publish(cmd)
                 started = True
+                dwell = now - settled_since if settled_since is not None else 0.
                 writer.writerow([now-start, stamp, math.degrees(angle), rate, cmd.angular.z] +
-                                ([math.degrees(gyro_angle)] if odom_rate_control else []))
-                if stop is not None:
-                    if use_gyro:
-                        if abs(odom.twist.twist.angular.z) > .01:
-                            settled_since = None
-                        elif settled_since is None:
-                            settled_since = now
-                        elif now - settled_since >= .4:
-                            return zero_deg, math.degrees(gyro_angle if odom_rate_control else angle), path
-                    elif now-stop >= 2 and abs(rate) < .002:
-                        return zero_deg, math.degrees(angle), path
+                                ([math.degrees(gyro_angle)] if odom_rate_control else []) +
+                                [odom.twist.twist.angular.z, in_range, dwell])
+                if done:
+                    if gyro_pid_hold:
+                        report(f'连续停稳 {dwell:.3f} 秒，闭环完成，总耗时 {now-start:.3f} 秒')
+                    return entry_deg, math.degrees(gyro_angle if odom_rate_control else angle), path
     finally:
         if started:
             for _ in range(6):

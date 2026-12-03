@@ -88,6 +88,7 @@ def stack(share, motion, arm_view_params=''):
     ompl['path_tolerance'] = .002
     execution = load('trajectory_execution')
     execution['trajectory_execution']['allowed_start_tolerance'] = 0.0
+    execution['trajectory_execution']['execution_duration_monitoring'] = False
     return [
         Node(package='tony_slam', executable='course_camera_transport.py',
              parameters=[{'use_sim_time': False}], output='screen'),

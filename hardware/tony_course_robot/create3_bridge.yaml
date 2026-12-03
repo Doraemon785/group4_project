@@ -33,3 +33,8 @@ topics:
   /course/native_turn_result:
     type: std_msgs/msg/String
     qos: {reliability: reliable, depth: 1}
+  /course/gyro_calibration_query:
+    from_domain: 129
+    to_domain: 29
+    type: std_msgs/msg/String
+    qos: {reliability: reliable, depth: 1}

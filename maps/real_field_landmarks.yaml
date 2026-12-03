@@ -9,6 +9,9 @@ corners:
   northwest_corner: [-1.56, -5.26, -1.592]  # PGM col 18, row 110; head south
   southwest_corner: [-1.64, -8.86, -0.034]  # PGM col 16, row 200; head east
   southeast_corner: [0.84, -8.90, 1.615]    # PGM col 78, row 201; head north
+# Blue star and arrow registered from the annotated map. This is a view pose,
+# not a topological corner or a pickup target.
+pickup_view: [-1.13, -5.50, 2.33]
 # Camera-only prior from the annotated RViz map. A live visual measurement
 # must confirm the worksite before it becomes a dock goal or keepout region.
 placement_view: {after_corner: southwest_corner, xy: [-0.36, -9.22]}

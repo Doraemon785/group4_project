@@ -153,3 +153,78 @@ def alignment_metrics(left, right, center, normal, up, front, height_offset, adv
                 stem_left=float(left_edge+min(0., lateral_advance)-half_stem),
                 stem_right=float(-right_edge-max(0., lateral_advance)-half_stem),
                 front=float(front - (points @ normal).max()))
+
+
+def trained_finger_edges(model, bgr, depth, k, distortion, camera, tcp):
+    """Find the visible inner edges in one RGB-D frame, at a common depth along the jaws.
+
+    The learned foreground model is from the 640x480 real pickup camera. The
+    crop follows the projected TCP. TF sets the working region and axes, but
+    must not contribute pixels to the two measured masks or their inner edges.
+    """
+    if bgr.shape[:2] != (480, 640) or depth.shape != bgr.shape[:2]:
+        return None
+    optical = camera[:3,:3].T @ (tcp[:3,3] - camera[:3,3])
+    if optical[2] <= .05:
+        return None
+    uv, _ = cv2.projectPoints(optical.reshape(1,3), np.zeros(3), np.zeros(3), k, distortion)
+    u,v = np.rint(uv.ravel()).astype(int)
+    x0,x1 = max(0,u-129), min(640,u+161)
+    y0,y1 = max(0,v-51), min(480,v+42)
+    if x1-x0 < 20 or y1-y0 < 20:
+        return None
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    sat = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)[:,:,1]
+    blur = cv2.GaussianBlur(gray,(5,5),0)
+    mm = np.clip(np.nan_to_num(depth, nan=0., posinf=0., neginf=0.)*1000,0,65535).astype(np.uint16)
+    median = cv2.medianBlur(mm,5)
+    roi = np.s_[y0:y1,x0:x1]
+    features = np.stack([gray[roi],sat[roi],blur[roi],(gray-blur)[roi],np.minimum(mm[roi],800)/5.,
+                         np.where(mm[roi]>0,median[roi]/5.,0.)],axis=-1).astype(np.float32)
+    mask = model.predict(features.reshape(-1,6))[1].reshape(features.shape[:2]).astype(np.uint8)
+    mask = cv2.morphologyEx(mask,cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
+    n,labels,stats,centroids = cv2.connectedComponentsWithStats(mask)
+    candidates = sorted((i for i in range(1,n) if stats[i,4]>30),key=lambda i:stats[i,4],reverse=True)[:2]
+    if len(candidates) != 2:
+        return None
+    axis = tcp[:2,0].copy()
+    norm = np.linalg.norm(axis)
+    if norm < 1.e-9:
+        return None
+    axis /= norm
+    side = np.array([-axis[1],axis[0]])
+    origin = tcp[:3,3]
+    clouds = []
+    kernel = np.ones((3,3),np.uint8)
+    for i in candidates:
+        binary = (labels == i).astype(np.uint8)
+        vv,uu = np.nonzero(cv2.erode(binary,kernel,borderType=cv2.BORDER_CONSTANT,borderValue=0) & (mm[roi]>0))
+        if len(vv) < 30:
+            return None
+        uu += x0
+        vv += y0
+        rays = cv2.undistortPoints(np.c_[uu,vv].astype(np.float32),k,distortion).reshape(-1,2)
+        optical = np.c_[rays,np.ones(len(rays))]*depth[vv,uu,None]
+        local = optical @ camera[:3,:3].T + camera[:3,3] - origin
+        x, y = local[:,:2] @ axis, local[:,:2] @ side
+        # Exclude tape/floor and distant black structures from the measured aperture.
+        keep = ((local[:,2] >= -.02) & (local[:,2] <= .06) & (abs(x) < .09) & (abs(y) < .10))
+        if np.count_nonzero(keep)<30:
+            return None
+        clouds.append((x[keep], y[keep], np.c_[uu[keep],vv[keep]]))
+    clouds.sort(key=lambda q:-float(np.median(q[1])))  # robot left, then right
+    left,right = clouds
+    if np.median(left[1]) <= np.median(right[1]):
+        return None
+    low = max(np.percentile(left[0],8),np.percentile(right[0],8))
+    high = min(np.percentile(left[0],92),np.percentile(right[0],92))
+    if high-low < .007:
+        return None
+    along = (low+high)/2
+    sections = [y[abs(x-along) <= .005] for x,y,_ in clouds]
+    if min(map(len,sections))<10:
+        return None
+    edges = (float(np.percentile(sections[0],10)),float(np.percentile(sections[1],90)))
+    if not .010 < edges[0]-edges[1] < .10:
+        return None
+    return np.r_[side,0.], tuple(e + origin[:2] @ side for e in edges), [p for _,_,p in clouds]

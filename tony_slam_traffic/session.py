@@ -10,7 +10,6 @@ import socket
 import subprocess
 import threading
 import time
-import uuid
 from datetime import datetime
 from urllib.parse import urlparse
 
@@ -101,12 +100,6 @@ class TrafficSessionManager(Node):
         self.next_lifecycle = 0.
         self.localization_steps = ()
         self.localization_future = None
-        self.calibration_token = None
-        if self.real and self.arguments['enable_motion'] == 'true':
-            self.calibration_request = self.create_publisher(String, '/course/native_turn_request', 1)
-            self.create_subscription(String, '/course/native_turn_result', self.on_calibration, 5)
-        else:
-            self.calibration_request = None
         self.start_time = time.monotonic()
         self.root = Path('/tmp/tony_traffic_sessions') / datetime.now().strftime('%Y%m%d-%H%M%S-%f')
         self.root.mkdir(parents=True)
@@ -220,13 +213,6 @@ class TrafficSessionManager(Node):
         elif client is self.amcl_update:
             self.get_logger().info(f'Test generation {self.generation}: AMCL stationary scan requested')
 
-    def on_calibration(self, message):
-        result = json.loads(message.data)
-        with self.lock:
-            if result.get('kind') == 'calibration' and result.get('token') == self.calibration_token:
-                self.calibration_token = None
-                self.get_logger().info(f"COURSE_GYRO_BIAS {result['gyro_bias']:+.6f} rad/s")
-
     def tick(self):
         with self.lock:
             now = time.monotonic()
@@ -246,13 +232,6 @@ class TrafficSessionManager(Node):
                         if now - self.start_time > 90.:
                             self.phase = 'error'
                             self.error = '课程复位：等待自动 AMCL 定位服务超时。'
-                    elif self.calibration_token is not None:
-                        publish_json(self.calibration_request, dict(
-                            kind='calibration', token=self.calibration_token))
-                        self.error = '请保持底盘静止，正在校准陀螺仪零偏。'
-                        if now - self.start_time > 90.:
-                            self.phase = 'error'
-                            self.error = '陀螺仪零偏校准超时。'
                     elif now - self.observed.get('mission', -math.inf) < 3.:
                         self.report_ready()
                     elif self.map_stamp is not None and 'localized' not in self.observed:
@@ -353,7 +332,6 @@ class TrafficSessionManager(Node):
                 *(() if self.real else ((self.amcl_initialize, Empty.Request()),)),
                 (self.amcl_update, Empty.Request()),
             ) if self.fixed_field and (self.real or self.generation > 1) else ()
-            self.calibration_token = uuid.uuid4().hex if self.calibration_request else None
             self.next_lifecycle = 0.
             self.start_time = time.monotonic()
             self.log_path = str(self.root / f'generation-{self.generation:04d}.log')

@@ -15,6 +15,7 @@ from rclpy.qos import qos_profile_sensor_data
 from tf2_ros import Buffer,TransformListener,TransformException
 from ament_index_python.packages import get_package_share_directory
 from tony_slam_arm.geometry import CollisionModel
+from tony_slam_arm.bowl_vision import UprightBowlModel, detect_bowl, draw_bowl
 from tony_slam_arm.field_targets import bowl_geometry, marker_pose, floor_squares
 from tony_slam_traffic.common import ros_seconds, matrix,publish_json,latched,spin,stamp_seconds
 
@@ -26,6 +27,7 @@ class RGBD(Node):
         self.cfg=yaml.safe_load((share/'config/full_course.yaml').read_text())['perception']
         self.real = self.declare_parameter('real', False).value
         self.surveyed_field = self.declare_parameter('surveyed_field', self.real).value
+        self.pickup_detect_after = None if self.surveyed_field else -1.
         self.field_cfg = (yaml.safe_load((share/'config/field_task.yaml').read_text())
                           if self.declare_parameter('field_task', False).value else None)
         if self.field_cfg:
@@ -39,12 +41,23 @@ class RGBD(Node):
         self.cloud=self.create_publisher(PointCloud2,'/course/depth/obstacles',5)
         self.events=self.create_publisher(String,'/course/observations',5)
         self.debug=self.create_publisher(Image,'/course/perception/image',5)
+        self.bowl_debug=self.create_publisher(Image,'/course/bowl/image',qos_profile_sensor_data)
+        self.bowl_pickup = self.bowl_place = False
+        self.upright_bowl = (UprightBowlModel(share/'config/field/upright_bowl_model.json')
+                             if self.real and self.field_cfg else None)
         self.create_subscription(CameraInfo,'/camera/camera_info',lambda m:setattr(self,'info',m),qos_profile_sensor_data)
         self.create_subscription(Image,'/camera/image_raw',lambda m:self.images.append(m),qos_profile_sensor_data)
         self.create_subscription(Image,'/camera/depth/image_raw',lambda m:self.depths.append(m),qos_profile_sensor_data)
         self.create_timer(.08,self.process_pending)
         self.create_subscription(JointState,'/robot_joint_states',self.joint,20)
         self.create_subscription(String,'/course/arm_state',lambda m:setattr(self,'payload',json.loads(m.data).get('payload_offset')),latched())
+        if self.field_cfg:
+            self.create_subscription(String, '/course/state', self.course_state, latched())
+    def course_state(self, msg):
+        state = json.loads(msg.data)
+        self.pickup_detect_after = state.get('pickup_detect_after', -1.)
+        self.bowl_pickup = state.get('stage') in ('pickup_view_search', 'pickup_bowl_view')
+        self.bowl_place = self.real and bool(state.get('gimbal_place'))
     def joint(self,m):self.joints.update(zip(m.name,m.position));self.joint_time=ros_seconds(self)
     def process_pending(self):
         if not self.depths or not self.images:return
@@ -132,9 +145,28 @@ class RGBD(Node):
             self.get_logger().warn('RGB-D frame skipped: '+str(error),throttle_duration_sec=5.)
 
     def field_observations(self, msg, rgb, depth, points, optical_to_base, base_to_odom):
+        after = getattr(self, 'pickup_detect_after', -1.)
+        allowed = after is not None and min(stamp_seconds(msg.header.stamp), stamp_seconds(self.rgb.header.stamp)) > after
+        real = getattr(self, 'real', False)
+        preview = real and self.bowl_debug.get_subscription_count() > 0
+        if not allowed and not preview:
+            return
         cfg = self.field_cfg
-        gray = cv2.cvtColor(rgb, cv2.COLOR_BGR2GRAY)
         intrinsics = np.asarray(self.info.k).reshape(3, 3)
+        bowl_pickup = real and self.bowl_pickup
+        bowl_place = real and self.bowl_place
+        bowl = None
+        if bowl_place:
+            bowl = self.upright_bowl.detect(rgb, depth, intrinsics, optical_to_base, **cfg['bowl'])
+        elif bowl_pickup or preview:
+            bowl = detect_bowl(rgb, depth, intrinsics, optical_to_base, **cfg['bowl'])
+        if preview:
+            image = self.bridge.cv2_to_imgmsg(draw_bowl(rgb, bowl), 'bgr8')
+            image.header = self.rgb.header
+            self.bowl_debug.publish(image)
+        if not allowed:
+            return
+        gray = cv2.cvtColor(rgb, cv2.COLOR_BGR2GRAY)
         distortion = np.asarray(self.info.d)
         marker = marker_pose(gray, intrinsics, distortion, cfg['marker']['real_black_side' if self.surveyed_field else 'black_side'],
                              optical_to_base, depth=depth)
@@ -157,12 +189,18 @@ class RGBD(Node):
                 objects['tapes'].append({'position': position.tolist()})
                 cv2.polylines(rgb, [corners], True, (0, 220, 0), 2)
             objects['tape'] = objects['tapes'][0]
-        fit = bowl_geometry(points, **cfg['bowl'], tape=tape)
+        fit = (bowl.center, bowl.radius) if bowl and (bowl_pickup or bowl_place) else None
+        if fit is None and not bowl_pickup:
+            # In real placement, fit the bowl independently: the tape is not a
+            # localization input, even when present in the image.
+            fit = bowl_geometry(points, **cfg['bowl'], tape=None if bowl_place else tape)
         if fit is not None:
             center, radius = fit
             objects['bowl'] = {
                 'position': (base_to_odom[:3, :3] @ center + base_to_odom[:3, 3]).tolist(),
                 'radius': radius}
+            if bowl_place and bowl is not None:
+                objects['bowl']['source'] = 'upright_rgbd'
         self.seq += 1
         publish_json(self.events, dict(stamp=stamp_seconds(msg.header.stamp), frame='odom',
                      sequence=self.seq, objects=objects, cloud_points=len(points),

@@ -142,6 +142,33 @@ class FieldTargetTests(unittest.TestCase):
             found = floor_squares(image, depth, k, None, camera, .15, strict=True, side_bounds=(.10, .22))
             self.assertEqual(bool(found), expected)
 
+    def test_place_outside_bowl_roi_is_rejected_and_partial_tape_keeps_its_own_center(self):
+        k = np.array([[420., 0., 320.], [0., 420., 240.], [0., 0., 1.]])
+        pitch = .55
+        camera = np.eye(4)
+        camera[:3, :3] = [[0., -math.sin(pitch), math.cos(pitch)], [-1., 0., 0.],
+                          [0., -math.cos(pitch), -math.sin(pitch)]]
+        camera[2, 3] = .40
+        v, u = np.indices((480, 640))
+        rays = np.stack(((u-320.)/420., (v-240.)/420., np.ones_like(u)), axis=-1) @ camera[:3,:3].T
+        depth = -.40 / np.minimum(rays[:,:,2], -.001)
+        xy = (rays * depth[:,:,None] + camera[:3,3])[:,:,:2] - [.65, .03]
+        close = (abs(xy[:,:,0] + .075) < .004) & (abs(xy[:,:,1]) < .075)
+        side = (abs(xy[:,:,1] - .075) < .004) & (abs(xy[:,:,0]) < .075)
+        bowl = np.array([.666, .021, .056])
+        for tape in (close, close | side):
+            image = np.where(tape, 28, 170).astype(np.uint8)
+            black_invalid = np.where(tape, 0., depth)
+            found = floor_squares(image, black_invalid, k, None, camera, .15,
+                                  strict=True, bowl_hint=bowl)
+            self.assertTrue(found)
+            np.testing.assert_allclose(found[0][0], [.65, .03, 0.], atol=.009)
+            if not np.any(tape & side):
+                self.assertFalse(floor_squares(image, black_invalid, k, None, camera, .15,
+                                               strict=True, bowl_hint=[.692, .03, .056]))
+            self.assertFalse(floor_squares(image, black_invalid, k, None, camera, .15,
+                                           strict=True, bowl_hint=[.90, .03, .056]))
+
     def test_bowl_center_is_not_tape_center(self):
         x, y = np.meshgrid(np.linspace(-.078, .078, 35), np.linspace(-.078, .078, 35))
         mask = x*x + y*y < .0775**2

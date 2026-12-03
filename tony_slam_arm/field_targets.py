@@ -218,7 +218,7 @@ def marker_pose(gray, intrinsics, distortion, side, optical_to_base, *,
     return best
 
 
-def _floor_square_candidates(gray, intrinsics, distortion, camera, side):
+def _floor_square_candidates(gray, intrinsics, distortion, camera, side, *, nominal_partial=False):
     """Project complete outlines and reconstruct candidates behind an occluded edge."""
     dark = cv2.inRange(gray, 0, 90)
     contours, _ = cv2.findContours(dark, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
@@ -228,7 +228,7 @@ def _floor_square_candidates(gray, intrinsics, distortion, camera, side):
             continue
         hull = cv2.convexHull(contour)
         uv = cv2.approxPolyDP(hull, .025 * cv2.arcLength(hull, True), True)
-        if len(uv) < 3:
+        if len(uv) < (2 if nominal_partial else 3):
             continue
         rays = cv2.undistortPoints(uv.astype(float), intrinsics, distortion).reshape(-1, 2)
         directions = np.c_[rays, np.ones(len(uv))] @ camera[:3, :3].T
@@ -242,12 +242,17 @@ def _floor_square_candidates(gray, intrinsics, distortion, camera, side):
             length = np.linalg.norm(edge)
             if abs(length-side) > .18*side:
                 continue
+            if nominal_partial:
+                midpoint = (start + end) / 2
+                start, end = midpoint - edge * (side / (2 * length)), midpoint + edge * (side / (2 * length))
+                edge = end - start
             normal = np.array([-edge[1], edge[0], 0.])
             for offset in (normal, -normal):
                 yield np.array([start, end, end+offset, start+offset]), .04
 
 
-def floor_squares(gray, depth, intrinsics, distortion, camera, side, *, strict=False, side_bounds=None):
+def floor_squares(gray, depth, intrinsics, distortion, camera, side, *, strict=False, side_bounds=None,
+                  bowl_hint=None, bowl_edge_limit=.10):
     """Fit outlines in metres. Black tape can have invalid depth, so project its
     pixels onto the floor and require adjacent measured floor for confirmation.
     Returns (base centre, image corners) ordered by agreement with nominal size.
@@ -256,8 +261,10 @@ def floor_squares(gray, depth, intrinsics, distortion, camera, side, *, strict=F
     origin = camera[:3, 3]
     tolerance = (.10 if strict else .25) * side
     minimum, maximum = side_bounds if side_bounds is not None else (side - tolerance, side + tolerance)
-    for corners, penalty in _floor_square_candidates(gray, intrinsics, distortion, camera, side):
-        if strict and penalty:
+    partial = bowl_hint is not None
+    for corners, penalty in _floor_square_candidates(gray, intrinsics, distortion, camera, side,
+                                                    nominal_partial=partial):
+        if strict and penalty and not partial:
             continue
         center = corners.mean(axis=0)
         if not .15 < center[0] < 2.:
@@ -269,6 +276,16 @@ def floor_squares(gray, depth, intrinsics, distortion, camera, side, *, strict=F
         unit = edges / lengths[:, None]
         if np.max(abs(np.sum(unit * np.roll(unit, 1, axis=0), axis=1))) > (.18 if strict else .28):
             continue
+        if partial:
+            delta = np.asarray(bowl_hint[:2]) - center[:2]
+            # A single edge admits two mirror squares. Only keep the square
+            # on the bowl side; the centre itself comes entirely from the tape.
+            if np.any(abs(unit[:, :2] @ delta) > lengths / 2):
+                continue
+            near_edges = np.linalg.norm((corners + np.roll(corners, -1, axis=0))[:, :2] / 2
+                                        - bowl_hint[:2], axis=1) <= bowl_edge_limit
+            if not np.any(near_edges):
+                continue
         # Sample both sides of each edge. Either the inner or the outer
         # boundary of the tape may have supplied the contour.
         along = corners[:, None, :] + np.linspace(.1, .9, 11)[None, :, None] * edges[:, None, :]
@@ -277,22 +294,37 @@ def floor_squares(gray, depth, intrinsics, distortion, camera, side, *, strict=F
         optical = (samples.reshape(-1, 3) - origin) @ camera[:3, :3]
         pixels, _ = cv2.projectPoints(optical, np.zeros(3), np.zeros(3), intrinsics, distortion)
         u, v = np.rint(pixels.reshape(5, 4, 11, 2)).astype(int).transpose(3, 0, 1, 2)
-        if u.min() < 0 or v.min() < 0 or u.max() >= gray.shape[1] or v.max() >= gray.shape[0]:
+        inside = (u >= 0) & (v >= 0) & (u < gray.shape[1]) & (v < gray.shape[0])
+        if not partial and not inside.all():
             continue
+        u, v = np.clip(u, 0, gray.shape[1]-1), np.clip(v, 0, gray.shape[0]-1)
         levels = gray[v, u].astype(float)
         stripe = levels[1:4].min(axis=0)
         contrast = (levels[-1] - stripe > 20) & (levels[0] - stripe > 15) & (stripe < 90)
+        contrast &= inside.all(axis=0)
         # The bowl can hide one edge. Require three tape-like sides, even if
         # some are only partially visible.
         coverage = contrast.mean(axis=1)
-        if np.count_nonzero(coverage >= .25) < 3 or (not strict and contrast.mean() < .35):
+        supported = coverage >= .25
+        if partial:
+            supported &= near_edges
+            # For a reconstructed square, its generating edge must be visible
+            # and in range, rather than a different edge of the hypothesis.
+            if not supported.any() or (penalty and not supported[0]):
+                continue
+        elif np.count_nonzero(supported) < 3 or (not strict and contrast.mean() < .35):
             continue
         measured = depth[v[-1], u[-1]]
         floor_depth = optical[:, 2].reshape(5, 4, 11)[-1]
         floor_z = origin[2] * (1. - measured / floor_depth)
-        if np.count_nonzero((measured > 0) & (abs(floor_z) < .025)) < 8:
+        valid_floor = (measured > 0) & (abs(floor_z) < .025) & inside[-1]
+        if partial:
+            valid_floor &= supported[:, None]
+        if np.count_nonzero(valid_floor) < 8:
             continue
         score = penalty + abs(lengths-side).mean() / side + .2 * (1.-contrast.mean())
+        if partial:
+            score += np.linalg.norm(delta) / side - np.count_nonzero(supported)
         vertices = (corners-origin) @ camera[:3, :3]
         quad, _ = cv2.projectPoints(vertices, np.zeros(3), np.zeros(3), intrinsics, distortion)
         candidates.append((score, center, np.rint(quad.reshape(4, 2)).astype(np.int32)))
