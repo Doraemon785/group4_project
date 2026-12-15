@@ -1,5 +1,6 @@
 """Fixed-field navigation for the historical robot129 manual RViz stack (domain 29)."""
 from pathlib import Path
+from runpy import run_path
 from tempfile import TemporaryDirectory
 
 import yaml
@@ -29,11 +30,19 @@ def generate_launch_description():
     localization['amcl']['ros__parameters']['scan_topic'] = '/scan'
     params.update(localization)
     cache = TemporaryDirectory(prefix='robot129_fixed_')
+    # This standalone deployment does not install the workstation ROS package.
+    configure = run_path(str(root / 'tony_slam_traffic/field_inflation.py'))['configure_field_inflation']
+    mask = configure(global_grid, root, cache.name)
     settings = Path(cache.name) / 'nav2.yaml'
     settings.write_text(yaml.safe_dump(params))
     options = dict(params_file=str(settings), autostart='true',
                    use_sim_time='false', use_composition='False')
     return LaunchDescription([
+        Node(package='nav2_map_server', executable='map_server', name='field_blocks_server',
+             parameters=[dict(yaml_filename=str(mask), topic_name='field_blocks')], output='screen'),
+        Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
+             name='lifecycle_manager_field_blocks',
+             parameters=[dict(autostart=True, node_names=['field_blocks_server'])]),
         Node(package='rplidar_ros', executable='rplidar_node', name='rplidar_node',
              parameters=[dict(serial_port='/dev/rplidar', serial_baudrate=256000,
                               frame_id='laser_link', inverted=False,

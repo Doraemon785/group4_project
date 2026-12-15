@@ -11,7 +11,7 @@
 
 机器人进入场地并静止后，在工作站项目根目录执行 `bash scripts/localize_real_field.sh 29`（手动）或 `bash scripts/localize_real_field.sh 129`（课程）。命令调用 AMCL 的全局定位服务，再用一次静止激光扫描更新粒子。RViz 中检查粒子是否聚集、激光是否与墙面重合，并用已知的车头方向核对结果。仅在已知大概位置时可用 **2D Pose Estimate** 提供额外线索。全局定位命令会重置此前的位姿估计。
 
-手动模式在机器人保留原部署的 `tony_slam_robot` 和底盘服务。部署固定地图入口时，将本目录的 `manual_fixed_field.launch.py` 和 `run_manual_fixed_field.sh`，以及 `maps/real_field.{yaml,pgm}` 和 `config/field/real_localization.yaml`，按仓库相对路径放在机器人 `~/tony_course_real/fixed_field/` 下。`tony-robot129-stack` 用户服务的 ExecStart 使用 `/bin/bash /home/tony/tony_course_real/fixed_field/hardware/tony_course_robot/run_manual_fixed_field.sh`。工作站的 `tony-robot129-viewer` 用户服务沿用桌面环境变量，将启动脚本设为本目录的 `run_manual_fixed_view.sh`。手动面板的重启按钮通过同一服务重新加载固定地图。
+手动模式在机器人保留原部署的 `tony_slam_robot` 和底盘服务。部署固定地图入口时，将本目录的 `manual_fixed_field.launch.py` 和 `run_manual_fixed_field.sh`，以及 `maps/real_field.{yaml,pgm}`、`config/field/real_localization.yaml`、`config/field/real_inflation.yaml` 和 `tony_slam_traffic/field_inflation.py`（需要 python3-opencv、python3-numpy 和 python3-yaml），按仓库相对路径放在机器人 `~/tony_course_real/fixed_field/` 下。`tony-robot129-stack` 用户服务的 ExecStart 使用 `/bin/bash /home/tony/tony_course_real/fixed_field/hardware/tony_course_robot/run_manual_fixed_field.sh`。工作站的 `tony-robot129-viewer` 用户服务沿用桌面环境变量，将启动脚本设为本目录的 `run_manual_fixed_view.sh`。手动面板的重启按钮通过同一服务重新加载固定地图。
 
 ## 课程硬件接口
 

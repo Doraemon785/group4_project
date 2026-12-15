@@ -1,0 +1,8 @@
+# Global costmap for maps/real_field.yaml. Absolute radii in metres.
+block_radius: 0.20
+wall_radius: 0.04
+# Crop only occupied pixels. Bounds are [column, row, width, height] from PGM top left.
+block_regions:
+  - [39, 129, 15, 13]
+  - [25, 164, 12, 13]
+  - [58, 169, 13, 14]

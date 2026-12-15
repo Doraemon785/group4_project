@@ -1,12 +1,14 @@
 """Gazebo mapping or fixed-field AMCL with shared Nav2 and traffic control."""
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import yaml
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction, GroupAction
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction, GroupAction, RegisterEventHandler
 from launch.conditions import IfCondition
+from launch.event_handlers import OnShutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node, SetRemap
@@ -14,19 +16,39 @@ from launch_ros.parameter_descriptions import ParameterFile, ParameterValue
 from nav2_common.launch import RewrittenYaml
 from tony_slam_arm.real_course import CAMERA_REMAPS, SIM_GIMBAL_CAMERA_REMAPS
 from tony_slam_traffic.desktop import native_gui_environment
+from tony_slam_traffic.field_inflation import configure_field_inflation
 
 
-def navigation_nodes(sim_time):
+def navigation_nodes(sim_time, context, field_root=None):
     servers = {
         'controller_server': 'nav2_controller', 'smoother_server': 'nav2_smoother',
         'planner_server': 'nav2_planner', 'behavior_server': 'nav2_behaviors',
         'bt_navigator': 'nav2_bt_navigator', 'waypoint_follower': 'nav2_waypoint_follower',
     }
-    params = ParameterFile(RewrittenYaml(source_file=LaunchConfiguration('nav2_params'),
+    source = LaunchConfiguration('nav2_params').perform(context)
+    names = list(servers)
+    field_actions = []
+    if field_root is not None:
+        cache = TemporaryDirectory(prefix='tony_field_grid_')
+        config = yaml.safe_load(Path(source).read_text())
+        grid = config['global_costmap']['global_costmap']['ros__parameters']
+        mask = configure_field_inflation(grid, field_root, cache.name)
+        source = str(Path(cache.name) / 'nav2.yaml')
+        Path(source).write_text(yaml.safe_dump(config))
+        names.insert(0, 'field_blocks_server')
+        field_actions = [
+            Node(package='nav2_map_server', executable='map_server', name='field_blocks_server',
+                 parameters=[dict(use_sim_time=sim_time, yaml_filename=str(mask),
+                                  topic_name='field_blocks')], output='screen'),
+            RegisterEventHandler(OnShutdown(on_shutdown=[
+                OpaqueFunction(function=lambda _: cache.cleanup())])),
+        ]
+    params = ParameterFile(RewrittenYaml(source_file=source,
         param_rewrites={'use_sim_time': str(sim_time).lower(), 'autostart': 'true'},
         convert_types=True), allow_substs=True)
     tf_remaps = [('/tf', 'tf'), ('/tf_static', 'tf_static')]
     return [
+        *field_actions,
         *[Node(package=package, executable=name, name=name, output='screen',
                parameters=[params], remappings=tf_remaps + (
                    [('cmd_vel', '/traffic/nav_cmd_vel')]
@@ -34,7 +56,7 @@ def navigation_nodes(sim_time):
           for name, package in servers.items()],
         Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
              name='lifecycle_manager_navigation', output='screen',
-             parameters=[dict(use_sim_time=sim_time, autostart=True, node_names=list(servers))]),
+             parameters=[dict(use_sim_time=sim_time, autostart=True, node_names=names)]),
     ]
 
 
@@ -116,7 +138,7 @@ def setup(_context):
                                 dst='/traffic/nav2_'+action+'/_action/'+part)
                        for action in ['navigate_to_pose','navigate_through_poses']
                        for part in ['send_goal','get_result','cancel_goal','feedback','status']],
-                     *navigation_nodes(sim_time)]),
+                     *navigation_nodes(sim_time, _context, share if fixed_field else None)]),
         *[Node(package='tony_slam', executable=name+'.py',
                parameters=[str(share / 'config/traffic.yaml'),
                            {'use_sim_time': sim_time, 'course_control':ParameterValue(LaunchConfiguration('mobile_arm'),value_type=bool)},
