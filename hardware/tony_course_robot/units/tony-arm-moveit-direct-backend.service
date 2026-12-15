@@ -1,0 +1,7 @@
+[Unit]
+Description=tony-arm-moveit-direct-backend
+[Service]
+Type=simple
+ExecStart=/bin/bash -c "source %h/tony_course_real/current/arm-env.sh && exec ros2 launch tony_arm_control arm_moveit_backend.launch.py legacy_sparse_adapter:=false description_file:=%h/tony_course_real/current/runtime/real_robot.urdf controllers_file:=%h/tony_course_real/current/runtime/controllers.yaml"
+KillSignal=SIGINT
+TimeoutStopSec=20

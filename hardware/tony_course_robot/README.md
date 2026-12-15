@@ -21,23 +21,29 @@
 
 - RPLIDAR 使用 `/dev/rplidar`，串口波特率 256000，帧为 `laser_link`。
 - 云台使用厂商 `PanTiltDriverNode` 的 `/dev/pan_tilt`（ID 1）。关节反馈从 `/joint_states` 重映射到 `/camera_debug/gimbal_joint_states`。
-- RealSense 使用 `realsense2_camera rs_launch.py camera_namespace:=/ camera_name:=dock_camera enable_sync:=true enable_depth:=true align_depth.enable:=true publish_tf:=false rgb_camera.color_profile:=640,480,15 depth_module.depth_profile:=640,480,15`。彩色由 `image_transport republish raw compressed` 转发到 `/camera_debug/rgb/compressed`，对齐的 16 位深度由 `image_transport republish raw compressedDepth` 转发到 `/course/hardware/depth/compressedDepth`。
+- RealSense 使用 `realsense2_camera rs_launch.py camera_namespace:=/ camera_name:=dock_camera enable_sync:=true enable_depth:=true align_depth.enable:=true publish_tf:=false rgb_camera.color_profile:=640,480,15 depth_module.depth_profile:=640,480,15`。彩色由 `camera_relay.py` 编码为 JPEG 并转发到 `/camera_debug/rgb/compressed`，对齐的 16 位深度由同一程序无损编码为 PNG 并转发到 `/course/hardware/depth/compressedDepth`。
 - 四轴复用已运行的 `/px100/arm_controller/follow_joint_trajectory` 和厂商 SDK。确认真机关节组模式为 position 后才能实机执行。夹爪使用 SDK 的实际位置反馈与设备角度转换。
 
-真机课程 RViz 的四轴调试面板使用机器人已有的 `tony-arm-mode-refresh`、`tony-arm-voltage` 和 `tony-arm-position-pid` 用户服务。将本目录的 `tony-arm-moveit-direct-backend.service.d/course-panel.conf` 按相同相对路径安装到机器人用户的 `~/.config/systemd/user/`，运行 `systemctl --user daemon-reload`。下次启动机械臂轨迹后端时将同时请求这三个服务。它们独立运行，因此在关闭整套真机程序时应一并停止。
+真机课程 RViz 的四轴调试面板使用机器人已有的 `tony-arm-mode-refresh`、`tony-arm-voltage` 和 `tony-arm-position-pid` 用户服务。安装器自动写入用户服务和课程面板依赖。下次启动机械臂轨迹后端时将同时请求这三个服务。它们独立运行，因此在关闭整套真机程序时应一并停止。
 
 ## 真机底盘与取物转向
 
-在机器人上将 `scripts/course_native_drive.py` 和 `scripts/measure_base_turn.py` 安装到 `~/tony_course_real/`，同步本目录的双向桥配置。将 `tony-course-native-drive.service` 安装到 `~/.config/systemd/user/`，执行 `systemctl --user daemon-reload` 和 `systemctl --user enable tony-course-native-drive.service`。随后启动双向桥时会同时启动原生域速度输出。独立调试窗口排他运行时应先停止双向桥，关联服务也会停止。
+一键脚本安装并启动双向桥和原生域速度输出，停止双向桥时原生域速度输出也停止。
 
 普通速度经桥进入 `/course/native_drive_cmd`。课程的取物对接使用前视方向，停稳后将本次有符号轴差经 /course/native_turn_request 送入原生域。原生驱动独占 /cmd_vel，调用与独立测试相同的 measure_turn，回传 /course/native_turn_result。课程核对本次请求编号和停稳结果，再直行或开始预抓取。
 
 ## 一键启动使用的部署文件
 
-从工作站运行 `bash scripts/start_real_course.sh --supported`。默认复用已经部署到 129 号车的资源：
+工作站和机器人使用 Ubuntu 22.04、ROS 2 Humble 软件源及系统 Python。机器人需保留厂商 `~/ros2_ws/install/setup.bash`，包含 Interbotix SDK、PX100 电机配置、云台驱动及其接口。需具备用户 systemd 会话、串口权限、`/dev/ttyDXL`、`/dev/rplidar`、`/dev/pan_tilt`、RealSense USB 和 Create 3 域 29 通信。首次补装软件需要联网和 sudo 权限。SSH 使用密钥或终端密码提示。
 
-- `~/tony_arm_releases/15c1f43/arm-env.sh`、`tony-arm-slider-sdk` 和 `tony-arm-moveit-direct-backend` 用户服务。
-- `~/tony_course_real/create3_bridge.yaml`、`~/tony_course_real/opt/ros/humble/lib/` 中的 domain_bridge 及 `tony-course-native-drive` 用户服务。启动桥时显式加入私有库路径。
-- `~/tony_course_real/releases/20261201/runtime/camera_relay.py`。复用已部署的 RGB-D 转发器，不启动依赖此车未安装的 image_transport 压缩插件的转发命令。
+从工作站桌面终端进入项目根目录。冷启动前让底盘静止、托稳机械臂并清空云台活动范围，SDK 初始化可能短暂卸力。执行
 
-工作站把当前 checkout 中的机械臂初始化程序通过 SSH 发给机器人执行，不替换厂商程序，不安装软件。SDK 的关节组运行模式和舵机寄存器是两回事：冷启动即便读到扭矩为 1、寄存器为位置模式，仍需要初始化 SDK 的 `arm` 组，否则 SDK 会拒收 JTC 下发的位置指令。冷启动确认托稳后使用 `--supported`，已有健康的持位不会重复配置或卸力。
+```bash
+bash scripts/start_real_course.sh --supported
+```
+
+1. 工作站补齐系统包，编译 [仓库内的消息和规划依赖](../../third_party/README.md) 与课程，生成 DDS、URDF、JTC 配置。可先用 `--prepare-only` 单独完成这一步。
+2. 通过 SSH 校验并解压 `build/real-course.tar.gz` 到机器人 `~/tony_course_real/releases/<摘要>/`。补齐 domain_bridge 等依赖，编译机械臂插件并安装用户服务，`current` 指向当前版本。`--deploy-only` 执行到这里为止。首次迁移旧部署或切换不同部署包时，若旧驱动仍在运行，脚本会停止部署，避免卸力。请在安全停机后重试。
+3. SDK 初始化 arm 组 position/time、核实持位，启动 JTC、底盘、相机、云台和雷达。已正常持位且驱动运行时可省略 `--supported`。工作站验证反馈后打开课程和地图 RViz，任务保持待命。启动日志位于 `~/.local/state/tony_slam/real_course_startup.log`。
+
+默认连接 `tony@192.168.1.129`，用 `TONY_ROBOT_SSH` 指定用户名和 IPv4 地址。多网卡或离线打包可设置 `TONY_LOCAL_IP`。自定义 `TONY_DDS_PROFILE` 会随部署包复制到机器人，勿包含凭据。`TONY_JOBS` 控制编译并行度。`TONY_NO_APT=1` 只检查缺包，不安装。

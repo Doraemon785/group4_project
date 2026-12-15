@@ -2,7 +2,7 @@
 # Build an isolated copy of the upstream 2D target, with only the course changes.
 include(FetchContent)
 FetchContent_Declare(course_smac_upstream
-  URL https://codeload.github.com/ros2-gbp/navigation2-release/tar.gz/refs/tags/release/humble/nav2_smac_planner/1.1.20-1
+  URL "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/nav2_smac_planner-1.1.20-1.tar.gz"
   URL_HASH SHA256=768ef6b928bb043d42e3409fd12b7b0b4b037a1fd43700b4c169e5cd8cd57238)
 FetchContent_GetProperties(course_smac_upstream)
 if(NOT course_smac_upstream_POPULATED)

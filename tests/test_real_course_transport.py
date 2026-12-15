@@ -38,3 +38,46 @@ def test_native_observation_bridge_has_no_path_to_create3():
         assert value.get('from_domain', config['from_domain']) == 29
         assert value.get('to_domain', config['to_domain']) == 129
         assert 'cmd_vel' not in value.get('remap', topic)
+
+
+def test_robot_relay_preserves_stamps_and_depth():
+    from cv_bridge import CvBridge
+    from hardware.tony_course_robot.camera_relay import encode
+
+    bridge = CvBridge()
+    for depth in (True, False):
+        pixels = (np.array([[0, 257], [1178, 65535]], dtype=np.uint16) if depth
+                  else np.full((8, 8, 3), 64, dtype=np.uint8))
+        image = bridge.cv2_to_imgmsg(pixels, '16UC1' if depth else 'bgr8')
+        image.header.stamp.sec = 42
+        image.header.frame_id = 'camera'
+        encoded = encode(bridge, image, depth)
+        assert encoded.header == image.header
+        decoded = (transport.depth_image(encoded) if depth else
+                   bridge.compressed_imgmsg_to_cv2(encoded, 'bgr8'))
+        np.testing.assert_array_equal(decoded, pixels)
+
+
+def test_release_is_reproducible_and_contains_runtime_inputs(tmp_path):
+    import subprocess
+    import tarfile
+
+    repo = Path(__file__).resolve().parents[1]
+    for folder in ('hardware', 'scripts'):
+        (tmp_path / folder).symlink_to(repo / folder, target_is_directory=True)
+    runtime = tmp_path / 'build/real-runtime'
+    runtime.mkdir(parents=True)
+    for filename in ('controllers.yaml', 'real_robot.urdf', 'dds.xml'):
+        (runtime / filename).write_text(filename)
+    for name in ('a', 'b'):
+        subprocess.run(['bash', 'scripts/package_real_course.sh', name], cwd=tmp_path, check=True)
+    assert (tmp_path / 'a').read_bytes() == (tmp_path / 'b').read_bytes()
+    with tarfile.open(tmp_path / 'a') as archive:
+        names = set(archive.getnames())
+        assert {'arm-env.sh', 'runtime/real_robot.urdf', 'runtime/controllers.yaml',
+                'runtime/dds.xml', 'scripts/measure_base_turn.py', 'scripts/course_native_drive.py',
+                'hardware/tony_arm_control/src/interbotix_arm.cpp',
+                'hardware/tony_course_robot/camera_relay.py',
+                'hardware/tony_course_robot/units/tony-arm-slider-sdk.service',
+                'hardware/tony_course_robot/install_release.sh'} <= names
+        assert not any('artifacts/' in path or '__pycache__' in path for path in names)

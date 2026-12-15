@@ -253,9 +253,9 @@ python3 -m unittest discover -s tests -p 'test_gazebo_pick_description.py' -v
 bash scripts/start_real_course.sh --supported
 ```
 
-`--supported` 表示机械臂已托稳且云台转动范围已清空。冷启动可能短暂卸力，云台会回正。脚本确认四轴与夹爪持位后会先打印提示，不必等 AMCL 才撤掉支撑。已在持位、SDK 模式正确且云台驱动已启动时，可不带该参数运行。脚本复用已有部署及工作站安装目录，SSH 使用密钥或终端密码提示，不在脚本里保存密码。
+`--supported` 表示机械臂已托稳且云台转动范围已清空。冷启动可能短暂卸力，云台会回正。脚本确认四轴与夹爪持位后会先打印提示，不必等 AMCL 才撤掉支撑。已在持位、SDK 模式正确且云台驱动已启动时，可不带该参数运行。脚本从当前仓库构建并同步部署包，SSH 使用密钥或终端密码提示，不在脚本里保存密码。
 
-脚本先确认 SDK 的 `arm` 组进入 `position/time`，再确认 JTC 为 `active`。随后启动或复用底盘桥、雷达、相机、RGB-D 转发和云台，收到实际数据后才检查 AMCL 和课程就绪。课程与两个 RViz 窗口由原复位管理器管理；已有健康会话不会重启。脚本不会开始任务、发送运动目标或改变保险杠逻辑。默认工作站安装为 `install/field_scene`，可用 `TONY_COURSE_INSTALL` 指向其他已构建版本，其他覆盖项见 `--help`。必要的真机部署文件见 [机器人接口](../../hardware/tony_course_robot/README.md)。
+脚本先确认 SDK 的 `arm` 组进入 `position/time`，再确认 JTC 为 `active`。随后启动或复用底盘桥、雷达、相机、RGB-D 转发和云台，收到实际数据后才检查 AMCL 和课程就绪。课程与两个 RViz 窗口由原复位管理器管理；已有健康会话不会重启。脚本不会开始任务、发送运动目标或改变保险杠逻辑。工作站消息和课程分别安装到 `install/real` 和 `install/course`。可提前用 `--prepare-only` 编译或用 `--deploy-only` 安装而不启动，覆盖项见 `--help`。必要的真机部署文件见 [机器人接口](../../hardware/tony_course_robot/README.md)。
 
 1. 复位或一键启动完成后，在 RViz 核对实际位置、车头朝向和激光与地图的对齐。固定起点由课程自动播种给 AMCL，正常开机无需手动全局定位；必要时可通过 **2D Pose Estimate** 重新给初值。
 2. 按 **开始完整课程** 时，课程记录本轮实测的 `map → base_link` 位置和航向。外圈阶段按顺序把下表中的车心目标直接提交给 Nav2；已识别的工位仍按相机观测接管对接和取放。到达工位所在路段的角点却尚未发现该工位时，课程在角点等待识别。

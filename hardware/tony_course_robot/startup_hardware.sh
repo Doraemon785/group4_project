@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Streamed to the robot with startup_arm.py appended as a shell function.
+# Run from the installed release on the robot.
 set -eo pipefail
 supported="$1"
-robot_course="$HOME/tony_course_real"
-arm_env="$HOME/tony_arm_releases/15c1f43/arm-env.sh"
-relay="$robot_course/releases/20261201/runtime/camera_relay.py"
-bridge="$robot_course/opt/ros/humble/lib/domain_bridge/domain_bridge"
-bridge_lib="$robot_course/opt/ros/humble/lib"
+release="$HOME/tony_course_real/current"
+robot_course="$release/hardware/tony_course_robot"
+arm_env="$release/arm-env.sh"
+relay="$robot_course/camera_relay.py"
+bridge=/opt/ros/humble/lib/domain_bridge/domain_bridge
+bridge_lib=/opt/ros/humble/lib
+run_arm_startup() { python3 "$robot_course/startup_arm.py" "$@"; }
 for file in "$arm_env" "$relay" "$bridge" "$bridge_lib/libdomain_bridge.so" "$robot_course/create3_bridge.yaml"; do
     [[ -r "$file" ]] || { echo "缺少真机部署文件 $file" >&2; exit 1; }
 done
@@ -42,7 +44,12 @@ ensure_unit() {
     if systemctl --user is-active --quiet "$unit"; then
         return
     fi
-    systemd-run --user --collect --unit="$unit" \
+    # Keep default discovery on the two-domain bridge so it can see Create 3.
+    local extra=()
+    if [[ "$unit" != tony-course-create3-drive ]]; then
+        extra+=("--setenv=FASTRTPS_DEFAULT_PROFILES_FILE=$FASTRTPS_DEFAULT_PROFILES_FILE")
+    fi
+    systemd-run --user "${extra[@]}" --collect --unit="$unit" \
         --setenv=ROS_DOMAIN_ID=129 --setenv=ROS_LOCALHOST_ONLY=0 \
         --setenv="AMENT_PREFIX_PATH=$AMENT_PREFIX_PATH" --setenv="PYTHONPATH=${PYTHONPATH:-}" \
         --setenv="LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" "$@"

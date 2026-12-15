@@ -1,0 +1,7 @@
+[Unit]
+Description=tony-arm-mode-refresh
+[Service]
+Type=simple
+ExecStart=/bin/bash -c "source %h/tony_course_real/current/arm-env.sh && exec ros2 run tony_arm_control arm_mode_refresh.py"
+KillSignal=SIGINT
+TimeoutStopSec=20

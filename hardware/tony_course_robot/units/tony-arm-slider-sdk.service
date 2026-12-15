@@ -1,0 +1,7 @@
+[Unit]
+Description=tony-arm-slider-sdk
+[Service]
+Type=simple
+ExecStart=/bin/bash -c "source %h/tony_course_real/current/arm-env.sh && exec ros2 launch tony_arm_control arm_sdk_only.launch.py description_file:=%h/tony_course_real/current/runtime/real_robot.urdf"
+KillSignal=SIGINT
+TimeoutStopSec=20

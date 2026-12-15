@@ -1,0 +1,8 @@
+[Unit]
+Description=Persist and restore four-axis arm position PID
+[Service]
+ExecStart=/bin/bash -c "source %h/tony_course_real/current/arm-env.sh && exec ros2 run tony_arm_control arm_position_pid.py"
+Restart=on-failure
+RestartSec=3
+[Install]
+WantedBy=default.target
