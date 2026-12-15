@@ -10,7 +10,9 @@ bash scripts/start_real_course.sh --supported
 
 脚本自动安装缺失依赖、编译、通过 SSH 部署、启动硬件与两个 RViz 窗口。首次运行可能提示输入 SSH 或 sudo 密码。确认 AMCL 定位后，手动点击 **开始完整课程**。仅构建和打包可使用 `--prepare-only`，无需接入真机。[部署要求和选项](hardware/tony_course_robot/README.md#一键启动使用的部署文件) · [课程操作](Docs/full_course/README.md#真机调试)
 
-The global static layer uses the saved grid throughout the run. Inflation, robot clearance and station keepouts are applied on top of it. Live lidar marks and clears temporary obstacles in the rolling local costmap. The default full-course Gazebo simulation also uses this map and AMCL. The original online-mapping course is available with `use_surveyed_field:=false`. [Field map](maps/real_field.yaml)
+The global static layer uses the saved grid throughout the run. Inflation, robot clearance and station keepouts are applied on top of it. Both costmaps use `/scan_nav2` for live obstacles. The global layer limits updates to 0.50 m around the base. The local layer marks returns up to 1.0 m from the lidar and removes isolated cells before inflation by default. See [lidar filtering and local avoidance](Docs/full_course/README.md#导航激光与局部避障).
+
+The default full-course Gazebo simulation also uses this map and AMCL. The original online-mapping course is available with `use_surveyed_field:=false`. [Field map](maps/real_field.yaml)
 
 ## Gazebo: fixed-base pick and hold
 

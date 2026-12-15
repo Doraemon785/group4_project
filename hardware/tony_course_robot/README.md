@@ -7,7 +7,7 @@
 | 入口 | ROS 域 | 定位扫描 | 地图使用方式 |
 |---|---|---|---|
 | 真机手动 RViz 选点 | 29 | `/scan` | 静态层和膨胀层供全局规划，局部激光层负责实时避障 |
-| 完整课程 | 129 | `/scan_slam` | 全局固定底图叠加 `/scan` 实时障碍、课程车身净空和工位禁行区，角点映射保存在 `maps/real_field_landmarks.yaml` |
+| 完整课程 | 129 | `/scan_slam` | 全局固定底图叠加 `/scan_nav2` 实时障碍、课程车身净空和工位禁行区，角点映射保存在 `maps/real_field_landmarks.yaml` |
 
 机器人进入场地并静止后，在工作站项目根目录执行 `bash scripts/localize_real_field.sh 29`（手动）或 `bash scripts/localize_real_field.sh 129`（课程）。命令调用 AMCL 的全局定位服务，再用一次静止激光扫描更新粒子。RViz 中检查粒子是否聚集、激光是否与墙面重合，并用已知的车头方向核对结果。仅在已知大概位置时可用 **2D Pose Estimate** 提供额外线索。全局定位命令会重置此前的位姿估计。
 

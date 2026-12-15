@@ -61,6 +61,7 @@
   <exec_depend>cv_bridge</exec_depend>
   <exec_depend>image_geometry</exec_depend>
   <exec_depend>laser_geometry</exec_depend>
+  <exec_depend>laser_filters</exec_depend>
   <exec_depend>sensor_msgs_py</exec_depend>
   <exec_depend>python3-opencv</exec_depend>
   <exec_depend>python3-pyqt5</exec_depend>

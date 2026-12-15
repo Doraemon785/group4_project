@@ -49,6 +49,8 @@ def setup(context):
     carry = cfg['manipulation']['carry_joints']
     if not legacy:
         field_task = yaml.safe_load((share/'config/field_task.yaml').read_text())
+        navigation = field_task['navigation']
+        filtered_scan = '/scan_nav2'
         carry = field_task['arm']['travel']
     positions = dict(zip(ARM_JOINTS, carry))
     positions.update(left_finger=.037,right_finger=-.037)
@@ -57,8 +59,15 @@ def setup(context):
         cost=p[name][name]['ros__parameters'];cost.pop('robot_radius',None)
         cost['footprint']=str((poly if legacy or name == 'global_costmap' else chassis_footprint()).round(6).tolist())
         cost['plugins']=(['static_layer'] if name=='global_costmap' else [])+['obstacle_layer']
-        if not legacy and name == 'local_costmap':
-            cost['obstacle_layer']['scan']['obstacle_max_range'] = float(field_task['navigation']['local_laser_mark_range'])
+        if not legacy:
+            cost['obstacle_layer']['scan']['topic'] = filtered_scan
+            if name == 'local_costmap':
+                cost['obstacle_layer']['scan']['obstacle_max_range'] = float(navigation['local_laser_mark_range'])
+                if navigation['local_denoise']:
+                    cost['plugins'].append('denoise_layer')
+                    cost['denoise_layer'] = {
+                        'plugin': 'nav2_costmap_2d::DenoiseLayer',
+                        'minimal_group_size': 2, 'group_connectivity_type': 8}
         if fixed_field and name == 'global_costmap':
             cost['static_layer'].update(map_topic='/map', subscribe_to_updates=False,
                                         footprint_clearing_enabled=False)
@@ -87,8 +96,10 @@ def setup(context):
                 'filter_info_topic': f'/course/keepout/{name.split("_", 1)[0]}/info'}
         if legacy:
             inflation_radius = 0.15 if name == 'global_costmap' else 0.075
+        elif name == 'local_costmap':
+            inflation_radius = float(navigation['local_inflation_radius'])
         else:
-            # StaticLayer reads float32 map resolution; the rolling map uses double.
+            # StaticLayer reads float32 map resolution.
             # Nav2 rounds radius/resolution up, so use the smaller representation.
             resolution = cost['resolution']
             inflation_radius = min(resolution, c_float(resolution).value)
@@ -109,7 +120,7 @@ def setup(context):
             cost['plugins'] = ['static_layer', 'inflation_layer', 'envelope_clearance', 'obstacle_layer']
             cost['obstacle_layer'].update(
                 plugin='tony_slam::ScopedObstacleLayer',
-                active_radius=float(field_task['navigation']['global_live_laser_radius']),
+                active_radius=float(navigation['global_live_laser_radius']),
                 upstream_inflation_radius=inflation_radius)
         cost['depth_layer']={'plugin':'nav2_costmap_2d::VoxelLayer','enabled':True,'publish_voxel_map':True,
             'origin_z':0.,'z_resolution':.05,'z_voxels':16,'max_obstacle_height':.8,'mark_threshold':0,
@@ -164,9 +175,15 @@ def setup(context):
         bt.write(real_bt, encoding='unicode')
         p['bt_navigator']['ros__parameters']['default_nav_to_pose_bt_xml'] = str(real_bt)
     if not legacy:
+        inflation = p['local_costmap']['local_costmap']['ros__parameters']['inflation_layer']
+        # Humble's default regulation floor (0.25 m/s) exceeds both course speeds.
+        follow.update(cost_scaling_dist=inflation['inflation_radius'],
+                      inflation_cost_scaling_factor=inflation['cost_scaling_factor'],
+                      regulated_linear_scaling_min_speed=follow['min_approach_linear_velocity'])
         controller['controller_plugins'].append('PickupFollowPath')
         controller['PickupFollowPath'] = dict(follow, desired_linear_vel=.065,
-            min_approach_linear_velocity=.018, rotate_to_heading_angular_vel=.20)
+            min_approach_linear_velocity=.018, regulated_linear_scaling_min_speed=.018,
+            rotate_to_heading_angular_vel=.20)
     return_bt = root/'return_to_start.xml'
     pickup_view_bt = root/'pickup_view.xml'
     pickup_handoff_bt = root/'pickup_handoff.xml'
@@ -266,6 +283,12 @@ def setup(context):
     station_camera_remaps = (CAMERA_REMAPS if real else
                              SIM_GIMBAL_CAMERA_REMAPS if fixed_field else [])
     course_nodes = [
+        *([Node(package='laser_filters', executable='scan_to_scan_filter_chain',
+                name='course_scan_filter', output='screen', respawn=True, respawn_delay=1.0,
+                parameters=[str(share/'config/field/nav2_scan.yaml'),
+                            {'use_sim_time': sim_time,
+                             'filter1.params.max_range': float(navigation['local_laser_mark_range'])}],
+                remappings=[('scan', '/scan'), ('scan_filtered', filtered_scan)])] if not legacy else []),
         IncludeLaunchDescription(PythonLaunchDescriptionSource(str(share/'launch/slam_navigation.launch.py')),launch_arguments=args.items()),
         Node(package='tony_slam',executable='course_rgbd.py',
              parameters=[{'use_sim_time':sim_time,'field_task':not legacy,'real':real,'surveyed_field':fixed_field}],

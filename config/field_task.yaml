@@ -12,7 +12,9 @@ gimbal:
   reprojection_limit: 1.5
 navigation:
   global_live_laser_radius: 0.5  # m from base_link; local sensing and bowl Keepout unchanged
-  local_laser_mark_range: 0.20  # m from lidar; raytrace clearing keeps its separate range.
+  local_laser_mark_range: 1.0  # m from lidar, also the near-field speckle filter range
+  local_inflation_radius: 0.25  # m, shared with RPP cost-based speed regulation
+  local_denoise: true  # Remove isolated occupied cells before local inflation
 keepout:
   resolution: 0.02
   global_clearance: 0.05

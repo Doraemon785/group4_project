@@ -9,7 +9,7 @@ case "$1" in
     packages+=(patch qtbase5-dev libopencv-dev ros-humble-ompl libyaml-cpp-dev
         python3-scipy python3-pyqt5 openssh-client iproute2
         ros-humble-{ros-base,rviz2,moveit,moveit-servo,robot-localization,nav2-bringup,navigation2}
-        ros-humble-{gazebo-ros-pkgs,image-geometry,laser-geometry,sensor-msgs-py,tf2-eigen,rosidl-default-generators})
+        ros-humble-{gazebo-ros-pkgs,image-geometry,laser-geometry,laser-filters,sensor-msgs-py,tf2-eigen,rosidl-default-generators})
     ;;
  robot)
     packages+=(ros-humble-domain-bridge ros-humble-hardware-interface ros-humble-moveit-msgs)

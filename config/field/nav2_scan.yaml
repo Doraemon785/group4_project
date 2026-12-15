@@ -1,0 +1,10 @@
+course_scan_filter:
+  ros__parameters:
+    filter1:
+      name: near_speckle
+      type: laser_filters/LaserScanSpeckleFilter
+      params:
+        # Distance mode. Launch supplies max_range from local_laser_mark_range.
+        filter_type: 0
+        filter_window: 2
+        max_range_difference: 0.10

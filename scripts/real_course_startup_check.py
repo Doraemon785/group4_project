@@ -118,7 +118,15 @@ class Check:
         if not self.wait(lambda: self.data.get(MISSION, {}).get('ready') is True and
                          self.data[MISSION].get('active') is False, 10):
             raise RuntimeError('课程管理器已就绪，但任务节点没有报告待命')
-        print('AMCL 和课程已就绪。请在 RViz 手动开始，脚本未发送运动目标。')
+        # The filter belongs to the managed course, so check it after launch.
+        def filtered_scan(msg):
+            if msg.ranges:
+                self.latest['/scan_nav2'] = monotonic()
+
+        self.node.create_subscription(LaserScan, '/scan_nav2', filtered_scan, qos_profile_sensor_data)
+        if not self.wait(lambda: '/scan_nav2' in self.latest, 5):
+            raise RuntimeError('未收到 /scan_nav2，请检查 course_scan_filter 和 laser_filters 依赖')
+        print('AMCL、Nav2 激光和课程已就绪。请在 RViz 手动开始，脚本未发送运动目标。')
 
 
 def main():
