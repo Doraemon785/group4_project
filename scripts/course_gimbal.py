@@ -9,7 +9,8 @@ import cv2
 import numpy as np
 import yaml
 from scipy.spatial import ConvexHull
-from tony_slam_arm.finger_vision import FINGER_LINKS, finger_surfaces, match_finger, project, trained_finger_edges
+from tony_slam_arm.finger_vision import (FINGER_LINKS, finger_surfaces, fingertip_edges,
+                                        match_finger, project, trained_finger_edges)
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge
 from rclpy.node import Node
@@ -120,6 +121,7 @@ class CourseGimbal(Node):
         self.insertion_view = False
         self.homing = False
         pointing_group = MutuallyExclusiveCallbackGroup()
+        self.create_service(Trigger, "/course/gimbal/hold_view", self.hold_view, callback_group=pointing_group)
         self.create_service(Trigger, "/course/gimbal/park_pick", self.park_pick, callback_group=pointing_group)
         self.create_service(Trigger, "/course/gimbal/look_up", self.look_up, callback_group=pointing_group)
         self.create_service(Trigger, "/course/gimbal/restore_view", self.restore_view, callback_group=pointing_group)
@@ -195,6 +197,23 @@ class CourseGimbal(Node):
             self.destroy_timer(timer)
             self.homing = False
             self.last_real_command = None
+
+    def hold_view(self, request, response):
+        """Latch actual pan/tilt, leaving frame processing active during manipulation."""
+        if (self.angles is None or not np.isfinite(self.angles).all()
+                or not 0. <= ros_seconds(self) - self.joint_time < .5):
+            response.message = '缺少新鲜的云台角度反馈，无法保持观察位'
+            return response
+        self.insertion_view = self.pick_reacquire = False
+        self.station_goal = self.angles.copy()
+        self.command = self.station_goal.copy()
+        self.last_real_command = None
+        self.scan_started = None
+        response.success = True
+        yaw, pitch = np.degrees(self.station_goal)
+        response.message = f'保持观察位 yaw={yaw:.2f}° pitch={pitch:.2f}°'
+        self.get_logger().info(response.message)
+        return response
 
     async def park_pick(self, request, response):
         if self.angles is None or ros_seconds(self) - self.joint_time >= .5:
@@ -357,7 +376,7 @@ class CourseGimbal(Node):
         at_station = bool(state.get('gimbal_hold'))
         phase = arm.get('phase')
         self.arm_phase = phase
-        self.inspect = at_station and phase in ('pregrasp', 'leveling', 'vision_align', 'vision_correct')
+        self.inspect = at_station and phase in ('pregrasp', 'leveling', 'vision_align', 'vision_correct', 'base_insert')
         self.inserting_or_lifting = at_station and phase in ('grasp', 'lifting')
         self.metrics = arm.get('alignment') or {}
         self.mission_time = ros_seconds(self)
@@ -386,20 +405,26 @@ class CourseGimbal(Node):
         show = bool(self.overlay.get_subscription_count())
         # Real grasp feedback must also run with no RViz image subscriber.
         measure = getattr(self, 'real', False) and self.arm_phase in (
-            'pregrasp', 'vision_align', 'vision_correct')
+            'pregrasp', 'vision_align', 'vision_correct', 'base_insert')
         if not (show or measure):
             return
         camera_inv = np.linalg.inv(camera)
         if show:
             display = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
             cv2.polylines(display, [np.rint(quad).astype('int32')], True, (0, 255, 255), 1)
-        trained = (trained_finger_edges(self.finger_model, bgr, depth, k, np.asarray(self.info.d), camera, tcp)
-                   if measure and bgr is not None and getattr(self, 'finger_model', None) is not None else None)
-        if trained is not None:
-            side_axis, edges, pixels = trained
+        measured_edges = None
+        if measure and bgr is not None:
+            args = depth, k, np.asarray(self.info.d), camera, tcp
+            if self.finger_model is not None:
+                measured_edges = trained_finger_edges(self.finger_model, bgr, *args)
+                method = 'trained'
+            if measured_edges is None:
+                measured_edges = fingertip_edges(gray, *args)
+                method = 'tips'
+        if measured_edges is not None:
+            side_axis, edges, pixels = measured_edges
             nominal = [np.asarray(finger['points']) @ side_axis for finger in fingers]
             translations = [(edge-ref)*side_axis for edge,ref in zip(edges,(nominal[0].min(),nominal[1].max()))]
-            method = 'trained'
         else:
             pixels, translations = [], []
             method = 'contour'
@@ -711,7 +736,10 @@ class CourseGimbal(Node):
         reacquiring = live_pickup and getattr(self, 'pick_reacquire', False) and self.arm_phase == 'vision_align'
         insist_on_tag = reacquiring or getattr(self, 'pick_corner_search', False)
         if live_pickup:
-            visible = False
+            # A fixed view can still see and measure a tag without following it.
+            visible = self.station_goal is not None and self.image_goal is not None
+            if visible:
+                live_target = 'tag'
             if tracking and ready and self.station_goal is None and not self.homing and not self.inserting_or_lifting:
                 live_target, live_goal = CourseGimbal.live_pickup_direction(self, now)
                 if insist_on_tag and live_target != 'tag':

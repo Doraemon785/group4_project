@@ -1,6 +1,7 @@
 // Read-only straight insertion preview in a copy of the current MoveIt scene.
 #include <moveit/moveit_cpp/moveit_cpp.h>
 #include <moveit/move_group/move_group_capability.h>
+#include <moveit/planning_scene_monitor/planning_scene_monitor.h>
 #include <moveit/robot_state/cartesian_interpolator.h>
 #include <moveit/robot_state/conversions.h>
 #include <moveit_msgs/srv/get_cartesian_path.hpp>
@@ -29,7 +30,14 @@ private:
         req->link_name != "px100/ee_gripper_link" || req->waypoints.size() != 1 ||
         !req->avoid_collisions || !(req->max_step > 0.0))
       return;
-    auto scene = context_->planning_scene_monitor_->copyPlanningScene();
+    // Humble's older MoveIt also supports cloning under the monitor read lock.
+    planning_scene::PlanningScenePtr scene;
+    {
+      planning_scene_monitor::LockedPlanningSceneRO locked(context_->planning_scene_monitor_);
+      if (!locked)
+        return;
+      scene = planning_scene::PlanningScene::clone(locked);
+    }
     scene->getWorldNonConst()->removeObject("field_pregrasp_boundary");
     auto state = scene->getCurrentState();
     moveit::core::robotStateMsgToRobotState(req->start_state, state, false);

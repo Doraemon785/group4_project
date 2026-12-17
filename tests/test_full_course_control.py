@@ -12,10 +12,11 @@ from unittest.mock import AsyncMock, Mock, call, patch
 import numpy as np
 import rclpy
 import yaml
+from action_msgs.srv import CancelGoal
 from builtin_interfaces.msg import Time
 from geometry_msgs.msg import Point, Pose, Quaternion, TransformStamped, Twist
 from scipy.spatial.transform import Rotation
-from sensor_msgs.msg import JointState
+from sensor_msgs.msg import Imu, JointState
 from std_msgs.msg import Header, String
 from std_srvs.srv import Trigger
 from tf2_ros import TransformException
@@ -46,7 +47,9 @@ class CourseGateTests(unittest.TestCase):
 
     def test_switches_the_single_output_between_navigation_and_docking(self):
         self.assertEqual(self.mode('nav'),.12)
+        self.node.dock.angular.z = -.013
         self.assertEqual(self.mode('dock'),.045)
+        self.assertEqual(self.sent[-1].angular.z, -.013)
         self.assertEqual(self.mode('hold'),0.)
 
     def test_traffic_stop_overrides_both_motion_sources(self):
@@ -154,6 +157,8 @@ class FieldDockingTests(unittest.TestCase):
         nav.send_goal_async.return_value.result.return_value = handle
         node = SimpleNamespace(pickup_view=(-1.13, -5.50, 2.33), pickup_view_tree='pickup-view.xml', return_tree='return-to-start.xml',
                                nav=nav, direct_future=None, direct_result=None, goal_count=0,
+                               pose=lambda: (None, 2.33+math.radians(5)), turn_retry_at=0.,
+                               docking={'pickup_view_trim_tolerance_deg': 5.},
                                get_clock=Mock(), get_logger=Mock(), fail=Mock(),
                                transition=Mock(), stopped_on_odometry=Mock(side_effect=[False, True]),
                                begin_field_station=Mock(), pickup_detect_after=None)
@@ -177,6 +182,60 @@ class FieldDockingTests(unittest.TestCase):
         node.transition.assert_called_with('pickup_view_search')
         cls.pickup_view_step(node, 'pickup_view_search')
         node.begin_field_station.assert_called_once()
+        node.fail.assert_not_called()
+
+    def test_pickup_view_gyro_trim_rechecks_map_before_detection(self):
+        cls = self.mission()
+        node = SimpleNamespace(active=True, real=True, gyro_bias=0., turn_retry_at=0.,
+            gyro_steering_ready=Mock(return_value=True), station_turn_clear=Mock(return_value=True),
+            pickup_view=(-1.13, -5.50, 2.33), docking={'pickup_view_trim_tolerance_deg': 5.},
+            tf=Mock(), pose=Mock(), get_clock=Mock(), get_logger=Mock(), transition=Mock(),
+            stopped_on_odometry=Mock(return_value=True), course_stage='pickup_view_settle',
+            pickup_detect_after=None, station_view_turn=None, fail=Mock())
+        node.start_station_view_turn = cls.start_station_view_turn.__get__(node)
+        node.get_clock.return_value.now.return_value.nanoseconds = 12_000_000_000
+        tf = TransformStamped()
+        tf.transform.rotation.w = 1.
+        node.tf.lookup_transform.return_value = tf
+        node.pose.return_value = (None, 2.33 + math.radians(30.5))
+        node.gyro_steering_ready.return_value = False
+        cls.pickup_view_step(node, node.course_stage)
+        self.assertIsNone(node.station_view_turn)
+        node.gyro_steering_ready.return_value = True
+        node.station_turn_clear.return_value = False
+        cls.pickup_view_step(node, node.course_stage)
+        self.assertIsNone(node.station_view_turn)
+        node.station_turn_clear.return_value = True
+        cls.pickup_view_step(node, node.course_stage)
+        first = node.station_view_turn['request']
+        self.assertEqual((node.mode, first['kind']), ('dock','handoff_align'))
+        self.assertAlmostEqual(first['turn_deg'], -30.5)
+        self.assertAlmostEqual(node.station_view_turn['heading'], math.radians(-30.5))
+        self.assertEqual(cls.pickup_camera_view(node, True)['gimbal_track'], False)
+        cls.pick_turn_result(node, String(data=json.dumps(dict(token='stale', final_deg=-30.5))))
+        self.assertIsNotNone(node.station_view_turn)
+        cls.pick_turn_result(node, String(data=json.dumps(dict(token=first['token'], timed_out=True))))
+        self.assertIsNone(node.station_view_turn)
+        self.assertIsNone(node.still_since_ns)
+        node.stopped_on_odometry.return_value = False
+        cls.pickup_view_step(node, node.course_stage)
+        self.assertIsNone(node.station_view_turn)
+        self.assertIsNone(node.pickup_detect_after)
+        # Across the +/-pi wrap the next shortest correction is +6 degrees.
+        node.stopped_on_odometry.return_value = True
+        node.pickup_view = (-1.13, -5.50, math.radians(-179))
+        node.pose.return_value = (None, math.radians(175))
+        cls.pickup_view_step(node, node.course_stage)
+        second = node.station_view_turn['request']
+        self.assertNotEqual(second['token'], first['token'])
+        self.assertAlmostEqual(second['turn_deg'], 6.)
+        node.transition.assert_not_called()
+        cls.pick_turn_result(node, String(data=json.dumps(dict(token=second['token'], final_deg=6.))))
+        node.pose.return_value = (None, math.radians(176))
+        cls.pickup_view_step(node, node.course_stage)
+        self.assertEqual(node.pickup_detect_after, 12.)
+        self.assertEqual(node.mode, 'hold')
+        node.transition.assert_called_once_with('pickup_view_search')
         node.fail.assert_not_called()
 
     def test_pre_stop_images_are_not_detected_by_either_pickup_camera(self):
@@ -243,6 +302,21 @@ class FieldDockingTests(unittest.TestCase):
         self.assertEqual(node.course_stage, 'outer')
         client.call_async.assert_called_once()
         node.begin_field_station.assert_not_called()
+
+    def test_navigation_failure_does_not_stop_manual_arm(self):
+        node = object.__new__(self.mission())
+        node.yaw_pid = node.mission_timer = Mock()
+        node.clear_workstations()
+        node.active = True
+        node.cancel_owned_goal = node.get_logger = Mock()
+        node.arm_state = {'phase': 'stowing', 'busy': True}
+        node.cancel_arm_goal = Mock()
+        node.arm_clients = {'cancel': Mock()}
+        node.fail('navigation error')
+        self.assertEqual((node.phase, node.active, node.mode), ('failed', False, 'hold'))
+        node.cancel_arm_goal.call_async.assert_not_called()
+        node.arm_clients['cancel'].call_async.assert_not_called()
+        self.assertEqual(node.arm_state['phase'], 'stowing')
 
     def test_rejected_startup_stow_keeps_navigation_held(self):
         mission = self.mission()
@@ -523,19 +597,207 @@ class FieldDockingTests(unittest.TestCase):
         pid.reset()
         self.assertAlmostEqual(pid.command(.1, .2, 20., .2), .06)
 
+    def insertion_node(self, pose, *, real=False):
+        node = SimpleNamespace(tf=Mock(), insert_done=Mock(), finished_insert=None, arm_state={},
+                               real=real, gyro_bias=.012, gyro_time=None, insert_heading=None,
+                               MISSION_PERIOD=.25, set_mission_period=Mock(),
+                               measured_yaw_rate=0., odom_time=1., get_clock=Mock(),
+                               local_grid=Mock(), speed=.02, grasp_tcp_offset=.01, gimbal_observation_timeout=.4,
+                               docking={'insert_speed': .02, 'insert_yaw_limit': .10, 'insert_deadband_deg': .2})
+        node.get_clock.return_value.now.return_value.nanoseconds = 1_000_000_000
+        node.tf.lookup_transform.return_value = pose
+        node.gyro_steering_ready = self.mission().gyro_steering_ready.__get__(node)
+        return node
+
+    def test_forward_insert_holds_correction_until_new_gyro_sample(self):
+        cls = self.mission()
+        pose = TransformStamped()
+        pose.transform.rotation.w = 1.
+        node = self.insertion_node(pose, real=True)
+        request = dict(goal=[.07, 0.], axis=[1., 0.], token='pick')
+        def sample(nanos, rate):
+            msg = Imu()
+            msg.header.stamp.nanosec = nanos
+            msg.angular_velocity.z = rate + node.gyro_bias
+            cls.observe_gyro(node, msg)
+        with patch.dict(cls.insert_with_base.__globals__, swept_free=Mock(return_value=True)):
+            cls.insert_with_base(node, request)
+            self.assertEqual(node.mode, 'hold')
+            sample(1, 0.)
+            cls.insert_with_base(node, request)
+            self.assertEqual(node.dock_command.linear.x, 0.)
+            sample(10_000_000, 0.)
+            cls.insert_with_base(node, request)
+            self.assertEqual(node.dock_command.angular.z, 0.)
+            sample(110_000_000, .2)
+            sample(210_000_000, 0.)
+            cls.insert_with_base(node, request)
+            self.assertAlmostEqual(node.dock_command.angular.z, -.02)
+            self.assertEqual(node.dock_command.linear.x, .02)
+            previous = node.dock_command
+            for nanos in [50_000_000, 250_000_000, 650_000_000]:
+                node.get_clock.return_value.now.return_value.nanoseconds = 1_000_000_000 + nanos
+                node.odom_time = 1. + nanos * 1.e-9
+                cls.insert_with_base(node, request)
+                self.assertEqual(node.mode, 'dock')
+                self.assertEqual(node.dock_command, previous)
+                self.assertEqual(node.insert_heading.pid.integral, 0.)
+            sample(210_000_000, -1.)  # Duplicate stamp must not change the command.
+            sample(220_000_000, math.nan)
+            cls.insert_with_base(node, request)
+            self.assertEqual(node.dock_command, previous)
+            sample(260_000_000, .1)
+            cls.insert_with_base(node, request)
+            self.assertAlmostEqual(node.dock_command.angular.z, -.0225 - .051*.1)
+            # Each move gets a fresh integration origin, including placement.
+            request['token'] = 'place'
+            cls.insert_with_base(node, request)
+            self.assertEqual(node.mode, 'hold')
+            sample(310_000_000, -1.)
+            sample(410_000_000, -1.)
+            cls.insert_with_base(node, request)
+            self.assertAlmostEqual(node.dock_command.angular.z, .10)
+            sample(400_000_000, 0.)  # Out-of-order IMU.
+            cls.insert_with_base(node, request)
+            self.assertEqual(node.mode, 'dock')
+            self.assertAlmostEqual(node.dock_command.angular.z, .10)
+            # Re-anchor to the current pose after a gap, not the missing rates.
+            pose.transform.rotation.z = math.sin(.015)
+            pose.transform.rotation.w = math.cos(.015)
+            sample(910_000_000, 0.)
+            cls.insert_with_base(node, request)
+            self.assertAlmostEqual(node.dock_command.angular.z, -.03)
+            node.gyro_time = None
+            pose.transform.translation.x = .063
+            cls.insert_with_base(node, request)
+            self.assertEqual(node.mode, 'dock')
+            self.assertAlmostEqual(node.dock_command.angular.z, -.03)
+            self.assertAlmostEqual(node.dock_command.linear.x, .007)
+            pose.transform.translation.x = .071
+            cls.insert_with_base(node, request)
+            self.assertEqual(node.dock_command, Twist())
+            node.insert_done.publish.assert_not_called()
+
+    def test_place_insert_deadband_and_distance_feedback_timeout(self):
+        cls = self.mission()
+        pose = TransformStamped()
+        pose.transform.rotation.w = 1.
+        node = self.insertion_node(pose, real=True)
+        angle = math.radians(.01)
+        request = dict(goal=[.05, 0.], axis=[math.cos(angle), math.sin(angle)], token='pick')
+        msg = Imu()
+        msg.angular_velocity.z = node.gyro_bias
+        with patch.dict(cls.insert_with_base.__globals__, swept_free=Mock(return_value=True)):
+            for stamp in (1, 50_000_000):
+                msg.header.stamp.nanosec = stamp
+                cls.observe_gyro(node, msg)
+                cls.insert_with_base(node, request)
+            self.assertEqual(node.dock_command.angular.z, 0.)
+            node.get_clock.return_value.now.return_value.nanoseconds = 1_510_000_000
+            cls.insert_with_base(node, request)
+            self.assertEqual(node.dock_command, Twist())
+            self.assertIsNone(node.insert_heading)
+            node.odom_time = 1.51
+            cls.insert_with_base(node, request)
+            self.assertEqual(node.mode, 'hold')
+            node.insert_done.publish.assert_not_called()
+
+    @staticmethod
+    def jaw_frame(stamp, angle, yaw=0., lateral=0., gap=.05, source='rgbd'):
+        axis = np.array([math.cos(yaw), math.sin(yaw), 0.])
+        side = np.array([-axis[1], axis[0], 0.])
+        jaw = np.array([.32, .01, .1])
+        tcp = jaw - .01 * axis
+        center = jaw + gap*(axis + math.tan(math.radians(angle))*side)
+        fingers = []
+        for name, sign in [('left', 1.), ('right', -1.)]:
+            frame = np.eye(4)
+            frame[:3, 3] = tcp + .02 * sign * side
+            point = jaw + (.02 * sign + lateral) * side
+            fingers.append(dict(link=f'px100/{name}_finger_link', transform=frame.tolist(),
+                                points=[point.tolist()]))
+        return String(data=json.dumps(dict(frame='base_link', stamp=stamp, finger_source=source,
+                                           center=center.tolist(), fingers=fingers,
+                                           tcp_origin=tcp.tolist(), tcp_axis=axis.tolist())))
+
+    def test_pick_insert_centres_stem_during_forward_motion(self):
+        cls = self.mission()
+        pose = TransformStamped()
+        pose.transform.rotation.w = 1.
+        node = self.insertion_node(pose, real=True)
+        node.arm_state = {'phase': 'base_insert'}
+        node.local_grid = None
+        request = dict(goal=[.05, 0.], axis=[1., 0.], token='pick')
+        def tick(stamp, angle, **kw):
+            node.get_clock.return_value.now.return_value.nanoseconds = int((stamp+.005)*1.e9)
+            cls.insert_observation(node, self.jaw_frame(stamp, angle, yaw=.20, **kw))
+            cls.insert_with_base(node, request)
+            return node.dock_command.angular.z
+        with patch.dict(cls.insert_with_base.__globals__, swept_free=Mock(return_value=True)):
+            cls.insert_with_base(node, request)
+            self.assertEqual(node.mode, 'hold')
+            tick(1.01, 1., source='tf')
+            self.assertEqual(node.mode, 'hold')
+            # A rotated waist can be aligned even with a nonzero body-frame Y offset.
+            for angle, stamp in [(.2, 1.02), (-.2, 1.04), (0., 1.06)]:
+                self.assertEqual(tick(stamp, angle), 0.)
+                self.assertEqual(node.dock_command.linear.x, .02)
+            left = tick(1.08, .21)
+            self.assertGreater(left, 0.)
+            self.assertEqual(node.dock_command.linear.x, .02)
+            self.assertAlmostEqual(math.degrees(node.insert_heading.bearing), .21)
+            self.assertEqual(tick(1.08, -2.), left)
+            self.assertTrue(node.insert_heading.holding)
+            self.assertLess(tick(1.12, -1.), 0.)
+            self.assertEqual(node.dock_command.linear.x, .02)
+            self.assertEqual(tick(1.15, 0.), 0.)
+            self.assertEqual(node.insert_heading.pid.integral, 0.)
+            self.assertLess(tick(1.20, 0., lateral=.003), 0.)
+            # A millimetre of lateral error near closure must not cause a large spin.
+            near = tick(1.25, 45., gap=.001)
+            self.assertGreater(near, 0.)
+            self.assertLess(near, .005)
+            self.assertEqual(tick(1.30, 5., gap=-.001), 0.)
+            request['token'] = 'next'
+            cls.insert_with_base(node, request)
+            self.assertEqual(node.dock_command, Twist())
+            cls.insert_observation(node, self.jaw_frame(1.30, 5.))
+            cls.insert_with_base(node, request)
+            self.assertEqual(node.mode, 'hold')
+
+    def test_place_insert_steers_without_costmap_and_requires_fresh_stop(self):
+        advance = self.mission().insert_with_base
+        pose = TransformStamped()
+        pose.transform.rotation.w = 1.
+        node = self.insertion_node(pose)
+        node.fail = Mock()
+        request = dict(goal=[.04, .002], axis=[math.cos(.05), math.sin(.05)], token='place')
+        node.arm_state = {'phase': 'place_insert'}
+        sweep = Mock(return_value=False)
+        with patch.dict(advance.__globals__, swept_free=sweep):
+            advance(node, request)
+            sweep.assert_not_called()
+            node.fail.assert_not_called()
+            self.assertGreater(node.dock_command.angular.z, 0.)
+            self.assertGreater(node.dock_command.linear.x, 0.)
+            node.speed = node.odom_time = 0.
+            pose.transform.translation.x = .05
+            advance(node, request)
+            node.insert_done.publish.assert_not_called()
+
     def test_base_insertion_finishes_once_at_fixed_odom_endpoint(self):
         advance = self.mission().insert_with_base
         pose = TransformStamped()
         pose.transform.rotation.w = 1.
-        node = SimpleNamespace(tf=Mock(), insert_done=Mock(), finished_insert=None, arm_state={},
-                               local_grid=Mock(), speed=.02, docking={'insert_speed': .02})
-        node.tf.lookup_transform.return_value = pose
+        node = self.insertion_node(pose)
         request = dict(goal=[.04, 0.], axis=[1., 0.], token='pick1')
         with patch.dict(advance.__globals__, swept_free=Mock(return_value=True)):
             advance(node, request)
             self.assertEqual((node.mode, node.dock_command.linear.x), ('dock', .02))
+            node.set_mission_period.assert_called_with(.05)
             pose.transform.translation.x = .041
             advance(node, request)
+            node.set_mission_period.assert_called_with(.25)
             self.assertEqual((node.mode, node.dock_command.linear.x), ('hold', 0.))
             node.insert_done.publish.assert_not_called()
             pose.transform.translation.x = .039
@@ -581,17 +843,34 @@ class FieldDockingTests(unittest.TestCase):
             self.assertEqual(list(sample.accelerations), [.4, -.2])
         self.assertEqual(path.joint_trajectory.points[0].positions[0], 0.)
 
+    def test_retreat_still_requires_clear_costmap(self):
+        advance = self.mission().insert_with_base
+        pose = TransformStamped()
+        pose.transform.rotation.w = 1.
+        request = dict(goal=[-.05, 0.], axis=[1., 0.], direction=-1, token='reverse')
+        for phase in ('release_retreat', 'pregrasp_retreat'):
+            node = self.insertion_node(pose)
+            node.arm_state = {'phase': phase}
+            node.footprint = Mock()
+            node.fail = Mock()
+            with patch.dict(advance.__globals__, swept_free=Mock(return_value=False)):
+                advance(node, request)
+                node.fail.assert_called_once()
+                self.assertEqual(node.dock_command, Twist())
+                node.local_grid = None
+                advance(node, request)
+                self.assertEqual(node.dock_command, Twist())
+
     def test_release_retreat_uses_signed_sweep_and_stopped_ack(self):
         advance = self.mission().insert_with_base
         pose = TransformStamped()
         pose.transform.rotation.w = 1.
-        node = SimpleNamespace(tf=Mock(), insert_done=Mock(), finished_insert=None, arm_state={},
-                               local_grid=Mock(), speed=.01, docking={'insert_speed': .02})
-        node.tf.lookup_transform.return_value = pose
+        node = self.insertion_node(pose)
         request = dict(goal=[-.15, 0.], axis=[1., 0.], direction=-1, token='release')
         with patch.dict(advance.__globals__, swept_free=Mock(return_value=True)) as env:
             advance(node, request)
             self.assertEqual(node.dock_command.linear.x, -.02)
+            self.assertEqual(node.dock_command.angular.z, 0.)
             self.assertEqual(env['swept_free'].call_args.kwargs['travel'], -.15)
             pose.transform.translation.x = -.151
             advance(node, request)
@@ -1710,6 +1989,53 @@ class FieldApproachTests(unittest.TestCase):
         script = Path(__file__).resolve().parents[1] / 'scripts/course_manipulation.py'
         return run_path(str(script))['Manipulation']
 
+    def test_cancel_only_own_pick_then_allow_manual_stow(self):
+        from concurrent.futures import Future
+        mission = run_path(str(Path(__file__).resolve().parents[1] /
+                               'scripts/full_course_mission.py'))['CourseMission']
+        node = object.__new__(mission)
+        node.yaw_pid = node.mission_timer = Mock()
+        node.clear_workstations()
+        node.active = True
+        node.cancel_owned_goal = node.get_logger = Mock()
+        node.cancel_arm_goal = Mock()
+        arm = object.__new__(self.manipulation())
+        arm.real, arm.motion, arm.field = True, True, {'arm': {'travel': [0.] * 4}}
+        arm.real_squeeze = .01
+        arm.busy, arm.request, arm.payload = False, None, None
+        arm.joints, arm.target = JointState(), {}
+        arm.publish, arm.stop_pub, arm.get_logger, arm.arm = Mock(), Mock(), Mock(), Mock()
+        pending = node.owned_arm_request = Future()
+        pick = arm.start('pick', Trigger.Response())
+        node.fail('base blocked')
+        self.assertEqual(node.phase, 'failed')
+        node.cancel_arm_goal.call_async.assert_not_called()
+        pending.set_result(pick)
+        cancel = node.cancel_arm_goal.call_async.call_args.args[0]
+        self.assertEqual(arm.cancel_goal(cancel, CancelGoal.Response()).return_code,
+                         CancelGoal.Response.ERROR_NONE)
+        arm.request = None
+        arm.run('pick')
+        self.assertEqual((arm.phase, arm.error, arm.busy), ('canceled', '', False))
+        self.assertEqual(arm.cancel_goal(cancel, CancelGoal.Response()).return_code,
+                         CancelGoal.Response.ERROR_GOAL_TERMINATED)
+        arm.target = None
+        stow = arm.start('stow', Trigger.Response())
+        self.assertTrue(stow.success)
+        self.assertEqual(arm.cancel_goal(cancel, CancelGoal.Response()).return_code,
+                         CancelGoal.Response.ERROR_UNKNOWN_GOAL_ID)
+        self.assertFalse(arm.aborted)
+        arm.request = None
+        arm.run('stow')
+        self.assertEqual((arm.phase, node.phase), ('stowed', 'failed'))
+        arm.arm.assert_called_once()
+        arm.stop_pub.publish.assert_not_called()
+        arm.arm.side_effect = RuntimeError('planning failed')
+        arm.run('stow')
+        self.assertEqual(arm.phase, 'failed')
+        self.assertIn('planning failed', arm.error)
+        arm.stop_pub.publish.assert_not_called()
+
     def test_field_travel_pose_fits_bumper_and_clears_front_camera(self):
         import yaml
         from tony_slam_arm.description import ARM_JOINTS
@@ -1872,7 +2198,7 @@ class FieldApproachTests(unittest.TestCase):
         delta = aligned.args[0][0]
         self.assertGreater(delta, 0.)
         self.assertEqual(aligned.kwargs,dict(waist_only=True))
-        arm.gimbal_move.assert_called_once_with('restore_view')
+        arm.gimbal_move.assert_not_called()
         arm.fresh_jaw_observation.assert_called_once()
         travel = arm.base_insert.call_args.args[2]
         direction = np.array([math.cos(delta), math.sin(delta), 0.])
@@ -1880,9 +2206,7 @@ class FieldApproachTests(unittest.TestCase):
         future_jaw = base[:3,3] + .23*direction + [travel, 0., .105]
         np.testing.assert_allclose(future_jaw[:2], center[:2])
         self.assertLess(abs((center-future_jaw) @ lateral), .025 - .005*np.abs(lateral).sum())
-        self.assertEqual(arm.base_insert.call_args.kwargs, {'rise': .025})
-        self.assertLess([c[0] for c in arm.method_calls].index('gimbal_move'),
-                        [c[0] for c in arm.method_calls].index('fresh_jaw_observation'))
+        self.assertEqual(arm.base_insert.call_args.kwargs, {'rise': .016})
 
     def test_straight_grasp_plan_uses_measured_waist_angle_and_aperture(self):
         ns = self.manipulation().preset_visual_pickup.__globals__
@@ -2060,14 +2384,16 @@ class FieldApproachTests(unittest.TestCase):
             self.assertIsNone(arm.insert_request)
             arm.station_translation.assert_not_called()
             events.append('action success')
-        new_measurements = iter([.020, .024])
+        new_measurements = iter([.014, .017])
+        arm.stable_grasp_sample.side_effect = lambda: arm.sdk_joints
         def until(done):
             if arm.phase == 'grasp_rise_readback':
                 self.assertFalse(done())
                 self.assertIsNone(arm.insert_request)
                 arm.station_translation.assert_not_called()
                 dz = next(new_measurements)
-                arm.sdk_joints = JointState(name=msg['JOINTS'], position=[0., dz, 0., 0.])
+                arm.sdk_joints = JointState(header=Header(stamp=Time(sec=len(events))),
+                                            name=msg['JOINTS'], position=[0., dz, 0., 0.])
                 events.append(('measured rise', dz))
                 self.assertTrue(done())
                 return
@@ -2082,17 +2408,21 @@ class FieldApproachTests(unittest.TestCase):
         arm.gimbal_move.side_effect = lambda op: events.append(op)
         scenes = []
         arm.apply.side_effect = lambda objects: scenes.append(deepcopy(objects))
-        cls.base_insert(arm, np.array([.35, .02, .08]), Rotation.identity(), .08, support, rise=.025)
+        cls.base_insert(arm, np.array([.35, .02, .08]), Rotation.identity(), .08, support,
+                        rise=field['arm']['grasp_rise'])
         _, service, req = arm.call.call_args.args
         self.assertEqual(service, '/compute_cartesian_path')
         expected = deepcopy(start)
-        expected.position.z += .025
+        expected.position.z += .016
         self.assertEqual(req.waypoints, [expected])
         self.assertTrue(req.avoid_collisions)
         arm.require_stationary.assert_called_once()
         arm.station_translation.assert_called_once_with(.08, 'base_insert')
-        self.assertEqual(events, ['action success', ('measured rise', .020),
-                                  ('measured rise', .024), 'observe_insert', 'base requested'])
+        arm.correct_grasp_wrist.assert_called_once()
+        arm.stable_grasp_sample.assert_called_once()
+        self.assertAlmostEqual(arm.correct_grasp_wrist.call_args.args[1], .096)
+        self.assertEqual(events, ['action success', ('measured rise', .014),
+                                  ('measured rise', .017), 'base requested'])
         self.assertIsNone(arm.insert_request)
         self.assertEqual(len(scenes), 2)
         self.assertEqual(req.max_velocity_scaling_factor, .90)
@@ -2137,7 +2467,12 @@ class FieldApproachTests(unittest.TestCase):
                              (GoalStatus.STATUS_CANCELED, 1),
                              (GoalStatus.STATUS_ABORTED, -4)):
             with self.subTest(status=status, code=code):
-                arm = Mock(field=True, insert_request=None)
+                arm = Mock(field=True, real=True, insert_request=None)
+                from trajectory_msgs.msg import JointTrajectoryPoint
+                path = RobotTrajectory()
+                path.joint_trajectory.joint_names = ['waist', 'shoulder', 'elbow', 'wrist_angle']
+                path.joint_trajectory.points = [JointTrajectoryPoint(positions=[0., 1., 0., -1.])]
+                arm.send_arm_trajectory.side_effect = lambda *a: cls.send_arm_trajectory(arm, *a)
                 arm.feedback_available.return_value = True
                 arm.execute.server_is_ready.return_value = True
                 handle = arm.wait.return_value
@@ -2154,10 +2489,11 @@ class FieldApproachTests(unittest.TestCase):
                         self.assertTrue(done())
                 arm.until.side_effect = until
                 if status == GoalStatus.STATUS_SUCCEEDED:
-                    cls.execute_arm(arm, RobotTrajectory(), 'grasp_rise')
+                    cls.execute_arm(arm, path, 'grasp_rise')
                 else:
                     with self.assertRaisesRegex(RuntimeError, 'grasp_rise: execution failed'):
-                        cls.execute_arm(arm, RobotTrajectory(), 'grasp_rise')
+                        cls.execute_arm(arm, path, 'grasp_rise')
+                self.assertIsNone(arm.rise_endpoint)
                 pending.result.assert_called_once()
 
     def test_height_readback_recovers_with_unchanged_encoders_after_fk_interrupt(self):
@@ -2167,12 +2503,13 @@ class FieldApproachTests(unittest.TestCase):
             with self.subTest(real=real):
                 arm = Mock(real=real, field={'arm': {'grasp_rise_tolerance': .002}},
                            insert_request=None)
+                arm.get_clock.return_value.now.return_value.nanoseconds = 1
                 setattr(arm, source, JointState(name=names, position=[0.]*4))
                 arm.grasp_joint_sample.side_effect = lambda: cls.grasp_joint_sample(arm)
                 arm.feedback_available.return_value = True
                 def new_measurement(done):
                     self.assertFalse(done())
-                    setattr(arm, source, JointState(name=names, position=[.1]*4))
+                    setattr(arm, source, JointState(header=Header(stamp=Time(sec=1)), name=names, position=[.1]*4))
                     self.assertTrue(done())
                 def lost_while_computing(state, *, sdk):
                     self.assertEqual(sdk, real)
@@ -2187,6 +2524,80 @@ class FieldApproachTests(unittest.TestCase):
                 cls.confirm_grasp_height(arm, .105)
                 self.assertEqual(arm.until.call_count, 2)
                 arm.fk.assert_called_once()
+
+    def test_wrist_needs_three_continuous_seconds_after_motion_or_feedback_gap(self):
+        cls = self.manipulation()
+        names = cls.stable_grasp_sample.__globals__['JOINTS']
+        recipe = yaml.safe_load((Path(__file__).resolve().parents[1]/'config/field_task.yaml').read_text())
+        for reason, expected in [('steady', 30), ('motion', 46), ('gap', 50),
+                                 ('restart', 45), ('backlog', 45)]:
+            with self.subTest(reason=reason), patch('time.monotonic_ns') as mono:
+                arm = Mock(real=True, field=recipe, hardware_epoch=0)
+                arm.feedback_available.return_value = True
+                arm.grasp_joint_sample.return_value = None
+                ticks = iter(i for i in range(51) if not (reason=='gap' and 15<=i<20))
+                def step(done):
+                    i = next(ticks)
+                    sec, ns = divmod(1000000000+i*100000000, 10**9)
+                    q = .004 if reason=='motion' and i==15 else 0.
+                    if reason=='restart' and i==15:
+                        arm.hardware_epoch += 1
+                    arm.grasp_joint_sample.return_value = JointState(
+                        header=Header(stamp=Time(sec=sec,nanosec=ns)), name=names, position=[0.,q,0.,0.])
+                    arm.get_clock.return_value.now.return_value.nanoseconds = 1000000000+i*100000000
+                    mono.return_value = (max(i-15,0) if reason=='backlog' else i)*100000000
+                    self.assertTrue(done())
+                arm.until.side_effect = step
+                stamp = cls.stable_grasp_sample(arm).header.stamp
+                self.assertEqual(stamp.sec*10**9 + stamp.nanosec, 1000000000+expected*100000000)
+
+    def test_recheck_settled_height_before_each_wrist_command(self):
+        cls = self.manipulation()
+        names = cls.confirm_grasp_height.__globals__['JOINTS']
+        def sample(z):
+            return JointState(name=names, position=[0.,0.,0.,z])
+        for heights, targets in [([.016], []), ([.013,.019,.016], [.013,.019])]:
+            arm = Mock(real=False, field={'arm': {'grasp_rise_tolerance': .002, 'grasp_wrist_attempts': 3}})
+            arm.grasp_joint_sample.side_effect = lambda: sample(.010)
+            arm.feedback_available.return_value = True
+            arm.stable_grasp_sample.side_effect = [sample(z) for z in heights]
+            arm.fk.side_effect = lambda state, sdk: Pose(position=Point(z=state.position[-1]))
+            cls.confirm_grasp_height(arm, .016)
+            self.assertEqual(arm.stable_grasp_sample.call_count, len(heights))
+            self.assertEqual([c.args[0]['wrist_angle'] for c in arm.correct_grasp_wrist.call_args_list], targets)
+
+    def test_wrist_only_height_correction_both_signs_and_reach_limit(self):
+        from moveit_msgs.msg import RobotTrajectory
+        from trajectory_msgs.msg import JointTrajectoryPoint
+        cls = self.manipulation()
+        ns = cls.plan_arm.__globals__
+        model = CollisionModel(Path(__file__).resolve().parents[1], moving_gimbal=True)
+        positions = dict(waist=.03, shoulder=1.57, elbow=-.4, wrist_angle=-1.17)
+        height = model.transforms(positions)[ns['TCP']][2, 3]
+        for dz in (-.005, -.002, .002, .005):
+            target = ns['wrist_height_target'](model, positions, height+dz, -1.17, math.radians(10))
+            self.assertLess((target+1.17)*dz, 0.)
+            measured = model.transforms(dict(positions, wrist_angle=target))[ns['TCP']][2, 3]
+            self.assertAlmostEqual(measured, height+dz)
+            arm = Mock(arm_model=model, field={'arm': {'grasp_wrist_limit_deg': 10.}},
+                       joints=JointState(name=list(positions), position=list(positions.values())),
+                       cfg={'velocity_scaling': .45})
+            arm.plan_arm.side_effect = lambda *a, **kw: cls.plan_arm(arm,*a,**kw)
+            plan = arm.call.return_value.motion_plan_response
+            plan.error_code.val = 1
+            plan.trajectory = RobotTrajectory()
+            path = plan.trajectory.joint_trajectory
+            path.joint_names = ['wrist_angle']
+            path.points = [JointTrajectoryPoint(positions=[target], velocities=[.03])]
+            cls.correct_grasp_wrist(arm, positions, height+dz, -1.17)
+            req = arm.call.call_args.args[2].motion_plan_request
+            self.assertEqual(req.group_name, 'pick_wrist')
+            self.assertAlmostEqual(req.goal_constraints[0].joint_constraints[0].position, target)
+            self.assertEqual(list(path.points[0].positions), [.03, 1.57, -.4, target])
+            self.assertEqual(list(path.points[0].velocities), [0., 0., 0., .03])
+            arm.execute_arm.assert_called_once_with(plan.trajectory, 'grasp_wrist')
+        with self.assertRaises(ns['ArmPlanUnavailable']):
+            ns['wrist_height_target'](model, positions, height+.1, -1.17, math.radians(10))
 
     def test_sdk_fk_uses_only_model_arm_joints(self):
         cls = self.manipulation()
@@ -2487,6 +2898,7 @@ class FieldGimbalTrackingTests(unittest.TestCase):
                 self.assertEqual([o['finger_source'] for o in observations], expected)
                 if expected[-1] == 'rgbd':
                     np.testing.assert_allclose(observations[-1]['fingers'][0]['points'], [[.248,.06,.15]])
+            node.arm_phase = 'base_insert'
             node.finger_model = Mock()
             node.info = SimpleNamespace(d=[])
             node.grasp_obs.publish.reset_mock()
@@ -2500,6 +2912,14 @@ class FieldGimbalTrackingTests(unittest.TestCase):
             obs = json.loads(node.grasp_obs.publish.call_args.args[0].data)
             self.assertEqual((obs['finger_source'],obs['finger_method']), ('rgbd','trained'))
             np.testing.assert_allclose([f['points'][0][0] for f in obs['fingers']], [.198,.180])
+            node.grasp_obs.publish.reset_mock()
+            with patch.dict(inspect.__globals__, trained_finger_edges=Mock(return_value=None),
+                            fingertip_edges=Mock(return_value=model_match)):
+                inspect(node, stamp, None, gray, np.ones_like(gray, dtype=float),
+                        np.eye(3), camera, top, rotation, quad, bgr=np.zeros((50,50,3),np.uint8))
+            match.assert_not_called()
+            obs = json.loads(node.grasp_obs.publish.call_args.args[0].data)
+            self.assertEqual((obs['finger_source'], obs['finger_method']), ('rgbd', 'tips'))
             for link in (*links, tcp):
                 saved = frames.pop(link)
                 node.grasp_obs.publish.reset_mock()
@@ -2803,9 +3223,44 @@ class FieldGimbalTrackingTests(unittest.TestCase):
             self.assertAlmostEqual(node.trajectory.call_args.args[0][0], min(.02,offset))
             self.assertEqual(node.trajectory.call_args.args[0][1], .015)
 
-    def test_visible_tag_stays_centering_target_when_parked_for_inspection(self):
+    def test_hold_view_uses_measured_angles_until_pick_or_place_is_done(self):
+        cls = run_path(str(Path(__file__).resolve().parents[1] / 'scripts/course_gimbal.py'))['CourseGimbal']
+        for pick, phases in (
+                (True, ('pregrasp', 'vision_align', 'vision_correct', 'grasp_rise',
+                        'base_insert', 'lifting', 'carry_pose')),
+                (False, ('placing', 'place_vision_align', 'place_waist', 'place_insert',
+                         'release_retreat', 'retracting', 'stowing'))):
+            measured = np.array([-.07, .62])
+            node = SimpleNamespace(real=True, motion=True, live_pickup=pick, place=not pick,
+                angles=measured.copy(), command=np.zeros(2), station_goal=None, pick_epoch=None,
+                homing=False, joint_time=1., velocities=np.zeros(2), images=[], scan_station=None,
+                get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=2_000_000_000)),
+                cfg={'angle_limit':1.0472, 'rate_limit':.40}, status=Mock(), observe=Mock(),
+                last_image_stamp=2., image_goal=np.array([.35,.23]), commands=Mock(), aim_real=Mock(),
+                bowl_observation=None, bowl_pixel_error=None, get_logger=Mock())
+            self.assertFalse(cls.hold_view(node, None, Trigger.Response()).success)
+            self.assertIsNone(node.station_goal)
+            node.joint_time = 2.
+            self.assertTrue(cls.hold_view(node, None, Trigger.Response()).success)
+            node.angles[1] += .001
+            for phase in phases:
+                cls.mission(node, String(data=json.dumps(dict(stage='manipulate', gimbal_track=True,
+                    gimbal_hold=pick, gimbal_place=not pick, gimbal_live_pickup=pick, arm={'phase':phase}))))
+                cls.update(node)
+                np.testing.assert_allclose(node.command, measured)
+                if phase in ('vision_align', 'base_insert'):
+                    self.assertTrue(node.inspect)
+                    self.assertTrue(json.loads(node.status.publish.call_args.args[0].data)['visible'])
+            self.assertEqual(node.observe.call_count, len(phases))
+            node.aim_real.assert_called_once()
+            np.testing.assert_allclose(node.aim_real.call_args.args[0], measured)
+            node.point_to = AsyncMock(return_value=Trigger.Response(success=True))
+            asyncio.run(cls.home(node, None, Trigger.Response()))
+            np.testing.assert_array_equal(node.point_to.call_args.args[0], np.zeros(2))
+
+    def test_visible_tag_centres_when_view_is_not_latched(self):
         gimbal = run_path(str(Path(__file__).resolve().parents[1] / 'scripts/course_gimbal.py'))['CourseGimbal']
-        for phase in ('pregrasp', 'leveling', 'vision_align', 'vision_correct', 'grasp', 'lifting'):
+        for phase in ('pregrasp', 'leveling', 'vision_align', 'vision_correct', 'base_insert', 'grasp', 'lifting'):
             with self.subTest(phase=phase):
                 measured = np.array([-.72, .66])
                 node = SimpleNamespace(live_pickup=False, pick_epoch=None, real=False, images=[], observe=Mock(), angles=measured, command=measured.copy(),
@@ -2816,6 +3271,8 @@ class FieldGimbalTrackingTests(unittest.TestCase):
                 node.trajectory = lambda angles, duration:gimbal.trajectory(node,angles,duration)
                 gimbal.mission(node, String(data=json.dumps({
                     'gimbal_track':True, 'gimbal_hold':True,'arm':{'phase':phase,'pickup_prepared':True}})))
+                if phase == 'base_insert':
+                    self.assertTrue(node.inspect)
                 gimbal.update(node)
                 positions = node.commands.publish.call_args.args[0].points[0].positions
                 np.testing.assert_allclose(positions, measured if phase in ('grasp','lifting')
@@ -2834,7 +3291,7 @@ class FieldReleaseTests(unittest.TestCase):
             self.assertEqual(goal.command.position, expected)
             client.send_goal_async.return_value.result.return_value.get_result_async.assert_not_called()
 
-    def test_pick_holds_camera_up_during_lift_and_travel(self):
+    def test_pick_holds_observation_angle_until_travel(self):
         arm = Mock(real=True, visual_grasp=True)
         arm.field = {'arm': {'travel': [.1]*4, 'lift_height': .1},
                      'marker': {'workpiece_height': .05}, 'bowl': {'height': .056, 'diameter': .155}}
@@ -2852,12 +3309,12 @@ class FieldReleaseTests(unittest.TestCase):
         sequence = [(name, args[0] if name == 'gimbal_move' else name)
                     for name, args, _ in arm.method_calls
                     if name in ('gimbal_move', 'visual_pickup', 'field_lift', 'arm')]
-        self.assertEqual(sequence, [('gimbal_move','park_pick'), ('visual_pickup','visual_pickup'),
-                                    ('gimbal_move','look_up'), ('field_lift','field_lift'),
+        self.assertEqual(sequence, [('gimbal_move','hold_view'), ('visual_pickup','visual_pickup'),
+                                    ('field_lift','field_lift'),
                                     ('arm','arm'), ('gimbal_move','home')])
         arm.arm.assert_called_once_with(arm.field['arm']['travel'], 'carry_pose')
 
-    def test_place_lowers_inserts_ten_cm_then_opens_and_retreats(self):
+    def test_place_lowers_inserts_measured_distance_then_opens_and_retreats(self):
         arm = Mock(real=True)
         arm.visual_grasp = True
         arm.field = {'docking': {'place_straight_distance': .10},
@@ -2874,14 +3331,15 @@ class FieldReleaseTests(unittest.TestCase):
         change[:3, :3] = Rotation.from_euler('z', .1).as_matrix()
         change[:3, 3] = [.15, .01, 0.]
         advance = np.eye(4)
-        advance[0,3] = -.10
+        advance[0,3] = -.073
+        arm.align_place_waist.return_value = .073
         arm.station_translation.side_effect = [advance, change]
         FieldApproachTests.manipulation().run_field(arm, 'place')
         calls = [(name, args, kw) for name, args, kw in arm.mock_calls
                  if name in ('lower_placement', 'align_place_waist', 'grip', 'station_translation', 'arm')]
         self.assertEqual([name for name, _, _ in calls],
                          ['lower_placement', 'align_place_waist', 'station_translation', 'grip', 'station_translation', 'arm', 'arm'])
-        self.assertEqual(calls[2][1], (.10, 'place_insert'))
+        self.assertEqual(calls[2][1], (.073, 'place_insert'))
         self.assertEqual(calls[3][1], (.037,))
         self.assertEqual(calls[4][1], (-.15, 'release_retreat'))
         self.assertEqual([args[1] for _, args, _ in calls[5:]], ['retracting', 'stowing'])
@@ -2892,7 +3350,7 @@ class FieldReleaseTests(unittest.TestCase):
         self.assertIsNone(arm.pick_paths)
         sequence = [(c[0], c.args[0] if c[0] == 'gimbal_move' else c.args[1])
                     for c in arm.method_calls if c[0] in ('gimbal_move', 'arm')]
-        self.assertEqual(sequence, [('gimbal_move','look_up'), ('arm','retracting'),
+        self.assertEqual(sequence, [('gimbal_move','hold_view'), ('arm','retracting'),
                                     ('arm','stowing'), ('gimbal_move','home')])
         self.assertEqual(arm.phase, 'released')
 
@@ -2907,10 +3365,10 @@ class FieldReleaseTests(unittest.TestCase):
         frame = np.eye(4)
         frame[0,3] = .3
         arm.arm_model.transforms.return_value = {ns['TCP']: frame,'px100/shoulder_link':np.eye(4)}
-        arm.fresh_place_center.side_effect = [np.array([.4,.02,.055]),np.array([.4,.001,.055])]
+        arm.fresh_place_center.side_effect = [np.array([.4,.02,.055]),np.array([.367,.001,.055])]
         support = ns['CollisionObject'](primitive_poses=[Pose()])
-        cls.align_place_waist(arm, support)
-        arm.gimbal_move.assert_called_once_with('observe_place')
+        self.assertAlmostEqual(cls.align_place_waist(arm, support), .067)
+        arm.gimbal_move.assert_not_called()
         arm.arm.assert_called_once_with([math.radians(2.)],'place_waist',waist_only=True)
         self.assertEqual(arm.fresh_place_center.call_count,2)
         self.assertAlmostEqual(support.primitive_poses[0].position.y,.001)
@@ -2929,37 +3387,37 @@ class FieldReleaseTests(unittest.TestCase):
         arm.until.side_effect = wait
         np.testing.assert_allclose(cls.fresh_place_center(arm),[1.,2.01,.055])
 
-    def test_place_keeps_lowered_pose_and_waist_correction_only(self):
+    def test_place_uses_single_joint_plan_to_recorded_grasp(self):
         cls = FieldApproachTests.manipulation()
-        ns = cls.lower_placement.__globals__
         arm = Mock()
-        arm.field = {'docking': {'place_straight_distance': .10}}
-        arm.pick_record = dict(grasp=[0.]*4, lifted=[.1]*4)
-        arm.payload, arm.waist_limits = [.01, 0., 0.], (-.4, .4)
-        arm.joints = JointState(name=list(ns['JOINTS']), position=[0.]*4)
-        arm.latest_transform.return_value = np.eye(4)
-        from geometry_msgs.msg import Point
-        from scipy.spatial.transform import Rotation
-        arm.fk.return_value = Pose(position=Point(x=.26, z=.1), orientation=Quaternion(w=1.))
-        state = {'radial': .26}
-        arm.cartesian_arm.side_effect = lambda pose, _: state.update(radial=pose.position.x)
-        def model(joints):
-            frame = np.eye(4)
-            frame[:3,:3] = Rotation.from_euler('z', joints['waist']).as_matrix()
-            frame[:3,3] = frame[:3,:3] @ [state['radial'], 0., .1]
-            return {ns['TCP']: frame}
-        arm.arm_model.transforms.side_effect = model
-
-        with patch.dict(ns, ros_seconds=lambda _: 0.):
-            cls.lower_placement(arm, np.array([.31, .04, .06]))
-        moves = [call[0] for call in arm.method_calls if call[0] in ('arm', 'cartesian_arm', 'station_translation')]
-        self.assertEqual(moves, ['arm', 'cartesian_arm', 'arm'])
-        self.assertEqual(arm.arm.call_args.args[1], 'place_waist')
-        self.assertTrue(arm.arm.call_args.kwargs['waist_only'])
-        waist = arm.arm.call_args.args[0][0]
-        final = model({'waist': waist})[ns['TCP']] @ [*arm.payload, 1.]
-        self.assertAlmostEqual(final[1], .04)
+        arm.pick_record = dict(grasp=[.1, .32, -.1, -.56])
+        with patch.dict(cls.lower_placement.__globals__, ros_seconds=lambda _: 1.):
+            cls.lower_placement(arm)
+        arm.require_stationary.assert_called_once()
+        arm.arm.assert_called_once_with(arm.pick_record['grasp'], 'placing')
+        arm.cartesian_arm.assert_not_called()
+        arm.until.assert_called_once()
         arm.station_translation.assert_not_called()
+
+    def test_place_distance_accounts_for_payload_offset_and_rejects_invalid_advance(self):
+        cls = FieldApproachTests.manipulation()
+        ns = cls.align_place_waist.__globals__
+        arm = Mock()
+        arm.field = {'arm': {'visual_waist_center_tolerance': .003}}
+        arm.joints = JointState(name=['waist'], position=[0.])
+        arm.payload = [.015, 0., 0.]
+        frame = np.eye(4)
+        frame[0,3] = .3
+        arm.arm_model.transforms.return_value = {ns['TCP']: frame}
+        support = ns['CollisionObject'](primitive_poses=[Pose()])
+        self.assertAlmostEqual(cls.align_place_waist(arm, support, np.array([.36,0.,.06])), .045)
+        arm.gimbal_move.assert_not_called()
+        for x in [.29, .315, float('nan')]:
+            arm.fresh_place_center.return_value = np.array([x, 0., .06])
+            with self.assertRaises(ns['ArmPlanUnavailable']):
+                cls.align_place_waist(arm, support)
+        arm.station_translation.assert_not_called()
+        arm.grip.assert_not_called()
 
     def test_gimbal_handoff_uses_controller_result(self):
         gimbal = run_path(str(Path(__file__).resolve().parents[1] / 'scripts/course_gimbal.py'))['CourseGimbal']
@@ -3138,3 +3596,25 @@ class FieldKeepoutTests(unittest.TestCase):
         self.assertGreater((global_mask == 100).sum(), (local == 100).sum())
 
 if __name__=='__main__':unittest.main()
+
+
+def test_legacy_cartesian_request_rescales_time_without_changing_path():
+    from builtin_interfaces.msg import Duration
+    from trajectory_msgs.msg import JointTrajectoryPoint
+    plan = run_path(str(Path(__file__).resolve().parents[1] /
+                        'scripts/course_manipulation.py'))['plan_field_cartesian']
+    request = SimpleNamespace(header=Header(), start_state=SimpleNamespace())
+    service = Mock()
+    service.Request.return_value = request
+    point = JointTrajectoryPoint(positions=[.25], velocities=[.2], accelerations=[.3],
+                                 time_from_start=Duration(nanosec=900000000))
+    arm = Mock(cfg={'velocity_scaling': .45})
+    result = arm.call.return_value
+    result.error_code.val, result.fraction = 1, 1.
+    result.solution.joint_trajectory.points = [point]
+    with patch.dict(plan.__globals__, GetCartesianPath=service):
+        plan(arm, JointState(), Pose(), 'lifting')
+    assert service.Request.call_args.kwargs['avoid_collisions']
+    assert point.time_from_start == Duration(sec=2)
+    np.testing.assert_allclose([point.positions[0], point.velocities[0], point.accelerations[0]],
+                               [.25, .09, .3 * .45**2])

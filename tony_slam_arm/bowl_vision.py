@@ -36,7 +36,7 @@ def _template(width, height):
     return weights, body, outline
 
 
-def _ground(depth, camera, k):
+def _ground(depth, camera, k, *, foreground=False):
     """Estimate the floor in the actual image, including small pitch/roll offsets."""
     v, u = np.mgrid[0:depth.shape[0]:6, 0:depth.shape[1]:6]
     z = depth[v, u]
@@ -45,6 +45,15 @@ def _ground(depth, camera, k):
     x, y, z = p.T
     keep = (x > .20) & (x < 2.8) & (abs(y) < 1.4) & (abs(z) < .12)
     design = np.column_stack((x, y, np.ones(len(x))))
+    if foreground:
+        # At a shallow pickup angle the bottom of a wall also lies within
+        # 12 cm of nominal ground. Seed from the lower part of this frame,
+        # then admit matching floor points anywhere, including near the bowl.
+        near = keep & (v[valid] >= .70 * depth.shape[0])
+        if np.count_nonzero(near) >= 50 and np.ptp(x[near]) >= .10 and np.ptp(y[near]) >= .10:
+            seed, _, rank, _ = np.linalg.lstsq(design[near], z[near], rcond=None)
+            if rank == 3 and np.linalg.norm(seed[:2]) <= .10:
+                keep &= abs(z - (x*seed[0] + y*seed[1] + seed[2])) < .024
     for error in (.024, .015, .012):
         if np.count_nonzero(keep) < 50:
             return None
@@ -62,7 +71,7 @@ def _points(u, v, depth, camera, k):
 
 def detect_bowl(bgr, depth, k, camera, *, diameter, height):
     """Match shape and colour, then verify metric size and nearby measured floor."""
-    ground = _ground(depth, camera, k)
+    ground = _ground(depth, camera, k, foreground=True)
     if ground is None:
         return None
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)

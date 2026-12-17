@@ -18,12 +18,12 @@ HARDWARE = ('scan_frequency', 'scan_mode', 'angle_compensate')
 RANGE = 'obstacle_layer.scan.obstacle_max_range'
 REMOTE = r"""
 set -eu
-unit=tony-lidar-tuned
+unit=tony-course-lidar
 old=tony-course-runtime-lidar
 start() {
     systemd-run --user --collect --unit="$unit" /bin/bash -c '
-        source ~/tony_arm_releases/15c1f43/arm-env.sh
-        exec ros2 run rplidar_ros rplidar_composition --ros-args -p serial_port:=/dev/rplidar -p serial_baudrate:=256000 -p frame_id:=laser_link -p "scan_frequency:=$1" -p "angle_compensate:=$2" "${@:3}"
+        source ~/tony_course_real/current/arm-env.sh
+        exec ros2 run rplidar_ros rplidar_node --ros-args -p serial_port:=/dev/rplidar -p serial_baudrate:=256000 -p frame_id:=laser_link -p "scan_frequency:=$1" -p "angle_compensate:=$2" "${@:3}"
     ' lidar "$@"
 }
 run() {
@@ -59,23 +59,33 @@ def read_parameters(node, name, keys):
         node.destroy_client(client)
 
 
-def hardware_apply(new, old, password):
+SAVE_RANGE = r"""
+set -eu
+dir="$HOME/.config/tony_slam"
+mkdir -p "$dir"
+tmp=$(mktemp "$dir/.range.XXXXXXXX")
+echo "$1" > "$tmp"
+mv "$tmp" "$dir/lidar_mark_range"
+"""
+
+
+def remote_apply(script, values, password):
     import shlex
     args = [str(v).lower() if isinstance(v, bool) else str(v)
-            for v in (*new, *old)]
+            for v in values]
     with tempfile.TemporaryDirectory(prefix='tony_lidar_') as directory:
         helper = Path(directory) / 'askpass'
         helper.write_text('#!/bin/sh\nprintenv TONY_LIDAR_PASSWORD\n')
         helper.chmod(0o700)
         proc = subprocess.run(
             ['ssh', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=yes',
-             '-o', 'NumberOfPasswordPrompts=1', 'tony@192.168.1.129',
+             '-o', 'NumberOfPasswordPrompts=1', os.getenv('TONY_ROBOT_SSH', 'tony@192.168.1.129'),
              shlex.join(['bash', '-s', '--', *args])],
-            input=REMOTE, text=True, capture_output=True,
+            input=script, text=True, capture_output=True,
             env=dict(os.environ, SSH_ASKPASS=str(helper), SSH_ASKPASS_REQUIRE='force',
                      TONY_LIDAR_PASSWORD=password), start_new_session=True, timeout=20)
         if proc.returncode:
-            raise RuntimeError(proc.stderr.strip() or '雷达服务重启失败')
+            raise RuntimeError(proc.stderr.strip() or '写入车端雷达配置失败')
 
 
 def main():
@@ -134,24 +144,31 @@ def main():
         if hardware[1] and not re.fullmatch(r'[a-zA-Z0-9 _.-]{1,40}', hardware[1]):
             status.set('扫描模式名称无效')
             return
+        selected = float(distance.get())
+        pending = CONFIG / 'lidar_mark_range'
+        try:
+            saved = float(pending.read_text())
+        except (OSError, ValueError):
+            saved = current[3]
         if hardware != current[:3]:
             if not messagebox.askokcancel('重启雷达', '会短暂中断激光，请先结束导航并停车。确定应用？'):
                 return
+        if hardware != current[:3] or selected != saved:
             password = simpledialog.askstring('连接机器人', 'SSH 密码（已配置密钥时可留空）', show='*')
             if password is None:
                 return
         else:
             password = ''
-        selected = float(distance.get())
         old = current
 
         def change():
             if hardware != old[:3]:
-                hardware_apply(hardware, old[:3], password)
+                remote_apply(REMOTE, (*hardware, *old[:3]), password)
             actual = read()
             if hardware != old[:3] and actual[:3] != hardware:
                 raise RuntimeError('驱动参数读回与请求不一致')
-            if selected != old[3] or (CONFIG / 'lidar_mark_range').exists():
+            if selected != saved:
+                remote_apply(SAVE_RANGE, (selected,), password)
                 CONFIG.mkdir(parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile(mode='w', dir=CONFIG, delete=False) as stream:
                     stream.write(str(selected) + '\n')

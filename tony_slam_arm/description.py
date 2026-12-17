@@ -14,6 +14,8 @@ def add_field_arm_states(semantic, arm):
     """Expose the field recipe in MoveIt's named arm goals."""
     waist = ET.SubElement(semantic, 'group', name='pick_waist')
     ET.SubElement(waist, 'joint', name='waist')
+    wrist = ET.SubElement(semantic, 'group', name='pick_wrist')
+    ET.SubElement(wrist, 'joint', name='wrist_angle')
     for key in ('travel', 'pregrasp_seed', 'lift', 'retract'):
         state = ET.SubElement(semantic, 'group_state', group='arm', name='course_' + key)
         for joint, value in zip(ARM_JOINTS, arm[key], strict=True):

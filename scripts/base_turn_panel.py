@@ -8,7 +8,71 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
-from measure_base_turn import measure_turn
+from measure_base_turn import DEFAULT_GYRO_SETTLE_SECONDS, HANDOFF_TURN_PID, measure_turn
+
+
+GYRO_PROBE_SETTLE_SECONDS = 5.
+
+
+class TurnPlot(tk.Canvas):
+    """Display the signed IMU turn angle for the current (or last) run."""
+
+    def __init__(self, parent):
+        super().__init__(parent, width=464, height=268, background='white', highlightthickness=0)
+        self.samples = []
+        self.target = None
+        self.bind('<Configure>', lambda _: self.draw())
+
+    def reset(self, target):
+        self.samples.clear()
+        self.target = target
+        self.draw()
+
+    def draw(self):
+        self.delete('all')
+        width, height = self.winfo_width(), self.winfo_height()
+        left, right, top, bottom = 68, width-18, 34, height-38
+        if right <= left or bottom <= top:
+            return
+        elapsed = self.samples[-1][0] if self.samples else 0.
+        time_span = max(5., math.ceil(elapsed / 5.) * 5.)
+        angles = [0., *(angle for _, angle in self.samples)]
+        if self.target is not None:
+            angles.append(self.target)
+        low, high = min(angles), max(angles)
+        pad = max(.25, (high-low)*.08)
+        low, high = low-pad, high+pad
+
+        def x(time_s):
+            return left + (right-left)*time_s/time_span
+
+        def y(deg):
+            return bottom - (bottom-top)*(deg-low)/(high-low)
+
+        for i in range(6):
+            tick = time_span*i/5
+            px = x(tick)
+            self.create_line(px, top, px, bottom, fill='#e5e7eb')
+            self.create_text(px, bottom+10, text=f'{tick:g}', anchor='n', fill='#374151')
+        for i in range(5):
+            tick = low + (high-low)*i/4
+            py = y(tick)
+            self.create_line(left, py, right, py, fill='#e5e7eb')
+            self.create_text(left-6, py, text=f'{tick:.1f}', anchor='e', fill='#374151')
+        self.create_rectangle(left, top, right, bottom, outline='#9ca3af')
+        self.create_text((left+right)/2, height-4, text='时间（秒）', anchor='s')
+        self.create_text(left, top-9, text='角度（°）', anchor='sw')
+        if self.target is not None:
+            self.create_line(left, y(self.target), right, y(self.target), fill='#c2410c', dash=(5, 3))
+            self.create_text(right-4, top-9, text=f'虚线为目标 {self.target:+g}°', anchor='se', fill='#9a3412')
+        points = [coordinate for t, angle in self.samples for coordinate in (x(t), y(angle))]
+        if len(points) >= 4:
+            self.create_line(*points, fill='#1463bf', width=2)
+        elif points:
+            px, py = points
+            self.create_oval(px-2, py-2, px+2, py+2, fill='#1463bf', outline='')
+        else:
+            self.create_text((left+right)/2, (top+bottom)/2, text='等待本轮的陀螺仪转角', fill='#6b7280')
 
 
 def watch_gyro(stop, sample, heading_sample):
@@ -53,13 +117,18 @@ def main():
     parser.add_argument('--odom-gyro', action='store_true', help='control from odometry rate and measure with IMU')
     args = parser.parse_args()
     use_gyro = args.gyro or args.odom_gyro
+    gyro_pid_hold = args.gyro and not args.odom_gyro
+    settle_seconds = GYRO_PROBE_SETTLE_SECONDS if gyro_pid_hold else DEFAULT_GYRO_SETTLE_SECONDS
     root = tk.Tk()
     root.title('真机底盘 · PID 转向测试（里程计控制 / 陀螺仪读回）' if args.odom_gyro else
                '真机底盘 · 陀螺仪 PID 转向测试' if use_gyro else '真机底盘 · PID 转向测试')
     panel = ttk.Frame(root, padding=18)
     panel.grid(sticky='nsew')
+    root.columnconfigure(0, weight=1)
+    root.rowconfigure(0, weight=1)
+    panel.columnconfigure(2, weight=1)
     entries = []
-    defaults = ('8', '1', '0.5', '7.8') if args.gyro and not args.odom_gyro else ('0.8', '0.3', '0.1', '7.2')
+    defaults = (*[f'{value:g}' for value in HANDOFF_TURN_PID], '7.8') if gyro_pid_hold else ('0.8', '0.3', '0.1', '7.2')
     for row, (label, default) in enumerate(zip(('Kp', 'Ki', 'Kd', '旋转角度（°）'),
                                                  defaults)):
         ttk.Label(panel, text=label).grid(row=row, column=0, sticky='w')
@@ -81,11 +150,15 @@ def main():
     sample = [None, None]
     heading_sample = [None, None]
     angle_sample = [None]
+    trace = queue.SimpleQueue()
+    plot = None
     live = tk.StringVar(value='等待 /imu 数据…')
     if use_gyro:
-        side = ttk.LabelFrame(panel, text='实时朝向与转角', padding=12)
-        side.grid(row=0, column=2, rowspan=7, padx=(14, 0), sticky='nsew')
-        ttk.Label(side, textvariable=live, width=28, justify='left').pack(anchor='w')
+        side = ttk.LabelFrame(panel, text='本轮底盘转角（陀螺仪）', padding=12)
+        side.grid(row=0, column=2, rowspan=8, padx=(14, 0), sticky='nsew')
+        ttk.Label(side, textvariable=live, justify='left').pack(anchor='w')
+        plot = TurnPlot(side)
+        plot.pack(fill='both', expand=True, pady=(6, 0))
         threading.Thread(target=watch_gyro, args=(monitor_stop, sample, heading_sample), daemon=True).start()
 
     def execute():
@@ -103,21 +176,34 @@ def main():
         running = True
         cancel.clear()
         angle_sample[0] = None
+        if plot is not None:
+            plot.reset(sign * angle)
         start.state(['disabled'])
         stop.state(['!disabled'])
         status.set(f'准备{direction.get()} {angle:g}°，正在连接底盘…')
 
         def run():
+            first_angle = None
+
+            def record_angle(value):
+                nonlocal first_angle
+                now = time.monotonic()
+                if first_angle is None:
+                    first_angle = now
+                angle_sample[0] = value
+                trace.put((now-first_angle, value))
+
             try:
-                zero, actual, path = measure_turn(sign * angle, kp, ki, kd, cancel.is_set,
-                                                 lambda msg: messages.put((False, msg)), use_gyro=use_gyro,
-                                                 odom_rate_control=args.odom_gyro,
-                                                 angle_report=lambda angle: angle_sample.__setitem__(0, angle))
+                entry, actual, path = measure_turn(sign * angle, kp, ki, kd, cancel.is_set,
+                                                   lambda msg: messages.put((False, msg)), use_gyro=use_gyro,
+                                                   odom_rate_control=args.odom_gyro, angle_report=record_angle,
+                                                   gyro_settle_seconds=settle_seconds, gyro_pid_hold=gyro_pid_hold)
                 error = sign * actual - angle
-                zero_label = '首次零速（里程计）' if args.odom_gyro else '首次零速'
+                entry_label = ('首次进入目标范围' if gyro_pid_hold else
+                               '首次零速（里程计）' if args.odom_gyro else '首次零速')
                 actual_label = '停稳实测（陀螺仪）' if use_gyro else '停稳实测'
                 messages.put((True, f'目标：{"左" if sign == 1 else "右"}转 {angle:g}°\n'
-                                    f'{zero_label}：{sign * zero:.3f}°　{actual_label}：{sign * actual:.3f}°\n'
+                                    f'{entry_label}：{sign * entry:.3f}°　{actual_label}：{sign * actual:.3f}°\n'
                                     f'误差：{error:+.3f}°（正值多转，负值少转）\n真机记录：{path}'))
             except Exception as exc:
                 messages.put((True, str(exc)))
@@ -139,13 +225,14 @@ def main():
             stamp, rate = sample
             angle = angle_sample[0]
             reading = ('等待新鲜 /imu 数据' if stamp is None or time.monotonic() - stamp > .5 else
-                       f'Z 轴角速度（原始）\n{rate:+.4f} rad/s\n{math.degrees(rate):+.2f} °/s')
+                       f'Z 轴角速度（原始） {rate:+.4f} rad/s  /  {math.degrees(rate):+.2f} °/s')
             integrated = '—' if angle is None else f'{angle:+.3f}°'
             heading_stamp, heading = heading_sample
             yaw = ('等待新鲜 /odom 数据' if heading_stamp is None or time.monotonic() - heading_stamp > .5
                    else f'{heading:+.2f}°')
-            live.set(f'车头朝向（odom 坐标系）\n{yaw}\n\n'
-                     f'本轮已转（陀螺仪积分）\n{integrated}\n\n{reading}\n\n累计转角正为左转，负为右转')
+            live.set(f'车头朝向（odom） {yaw}     本轮转角 {integrated}\n'
+                     f'{reading}\n'
+                     '左转为正，右转为负')
         while not messages.empty():
             done, msg = messages.get_nowait()
             status.set(msg)
@@ -156,12 +243,23 @@ def main():
                 if closing:
                     root.destroy()
                     return
+        if plot is not None:
+            dirty = False
+            while not trace.empty():
+                plot.samples.append(trace.get_nowait())
+                dirty = True
+            if dirty:
+                plot.draw()
         root.after(100, poll)
 
     start = ttk.Button(panel, text='确认转向', command=execute)
     start.grid(row=5, column=0, pady=10)
     stop = ttk.Button(panel, text='停止', command=cancel.set, state='disabled')
     stop.grid(row=5, column=1)
+    if use_gyro:
+        settle_text = (f'PID 持续闭环，角度达标且停稳 {settle_seconds:g} 秒后结束' if gyro_pid_hold else
+                       f'里程计连续停稳 {settle_seconds:g} 秒后出结果')
+        ttk.Label(panel, text=settle_text).grid(row=7, columnspan=2, sticky='w')
     ttk.Label(panel, textvariable=status, wraplength=480).grid(row=6, columnspan=2, sticky='w')
     root.protocol('WM_DELETE_WINDOW', close)
     root.after(100, poll)

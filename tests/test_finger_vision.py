@@ -4,8 +4,55 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from tony_slam_arm.finger_vision import (alignment_metrics, finger_surfaces, insertion_alignment_ok, match_finger,
-                                        project)
+from tony_slam_arm.finger_vision import (alignment_metrics, finger_surfaces, fingertip_edges,
+                                        insertion_alignment_ok, match_finger, project,
+                                        trained_finger_edges, visible_fingertips)
+
+
+def test_raised_tips_against_bowl_and_black_tape():
+    # 2026-12-18 c278645b at base_insert. Only the debug image survived;
+    # use the logged TCP projection for the 2-D test, never invent its depth.
+    with np.load(Path(__file__).parent/'data/pick_fingertips.npz') as data:
+        gray = np.zeros((480, 640), np.uint8)
+        gray[300:, 220:460] = data['raised']
+        args = (329, 365, 1.014)
+        tips = visible_fingertips(gray, *args)
+        np.testing.assert_allclose([np.median(p, axis=0) for p in tips],
+                                   [[306, 382], [383, 373]], atol=2)
+        for x in [280, 375]:
+            hidden = gray.copy()
+            hidden[352:400, x:x+42] = 150
+            assert visible_fingertips(hidden, *args) is None
+        gray[300:, 220:460] = data['tape']
+        assert visible_fingertips(gray, *args) is None
+
+
+def test_measured_tip_depth_when_palm_connects_the_fingers():
+    # Real RGB-D pair 26 (2026-12-03), cropped with its original calibration.
+    root = Path(__file__).resolve().parents[1]
+    model = cv2.ml.RTrees_load(str(root/'config/field/finger_rgbd_rtrees.xml.gz'))
+    with np.load(root/'tests/data/pick_fingertips.npz') as data:
+        bgr = np.full((480, 640, 3), 150, np.uint8)
+        depth = np.zeros((480, 640), np.float32)
+        bgr[300:, 220:460] = data['bgr']
+        depth[300:, 220:460] = data['depth']*.001
+        args = data['k'], data['d'], data['camera'], data['tcp']
+        baseline = trained_finger_edges(model, bgr, depth, *args)
+        assert baseline is not None
+        # Simulate a higher palm occluding the roots, retaining real tip measurements.
+        bgr[415:, 280:450] = 22
+        depth[415:, 280:450] = .323
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        assert trained_finger_edges(model, bgr, depth, *args) is None
+        side, edges, pixels = fingertip_edges(gray, depth, *args)
+        np.testing.assert_allclose(side, baseline[0])
+        assert abs(np.mean(edges)-np.mean(baseline[1])) < .004
+        assert all(p[:, 1].max() < 415 for p in pixels)
+        for x in [280, 375]:
+            missing = depth.copy()
+            missing[:, x:x+60] = 0.
+            assert fingertip_edges(gray, missing, *args) is None
+        assert fingertip_edges(gray, np.full_like(depth, .48), *args) is None
 
 
 def test_measured_shift_and_occlusion_on_original_finger_mesh():

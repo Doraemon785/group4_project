@@ -5,13 +5,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from tony_slam_arm.bowl_vision import UprightBowlModel, detect_bowl, draw_bowl
+from tony_slam_arm.bowl_vision import UprightBowlModel, _ground, detect_bowl, draw_bowl
 
 
-def scene(with_bowl):
+def scene(with_bowl, pitch=.19):
     k = np.array([[605., 0., 320.], [0., 605., 246.], [0., 0., 1.]])
     camera = np.eye(4)
-    pitch = .19
     s, c = math.sin(pitch), math.cos(pitch)
     camera[:3, :3] = [[0., -s, c], [-1., 0., 0.], [0., -c, -s]]
     camera[:3, 3] = [0., 0., .415]
@@ -40,6 +39,30 @@ def scene(with_bowl):
             image[mask] = (101, 136, 148)
     depth[~np.isfinite(depth)] = 0.
     return image, depth, k, camera, center
+
+
+def test_pickup_floor_rejects_wall_base_at_different_camera_angles():
+    for pitch in (.19, .26, .34):
+        image, depth, k, camera, center = scene(True, pitch)
+        # A wall just behind the tape contributes many points near ground level.
+        v = np.arange(depth.shape[0])[:, None]
+        wall = 1.4 / (camera[0, 2] + (v-k[1, 2])/k[1, 1]*camera[0, 1])
+        depth = np.minimum(wall, np.where(depth > 0, depth, np.inf))
+        plane = _ground(depth, camera, k, foreground=True)
+        assert plane is not None
+        assert abs(plane[:2] @ center + plane[2]) < .004
+        bowl = detect_bowl(image, depth, k, camera, diameter=.155, height=.056)
+        assert bowl is not None
+        np.testing.assert_allclose(bowl.center, [*center, .056], atol=.02)
+
+
+def test_pickup_floor_fallback_and_missing_depth():
+    image, depth, k, camera, _ = scene(False)
+    depth[int(.70 * len(depth)):] = 0.
+    plane = _ground(depth, camera, k, foreground=True)
+    np.testing.assert_allclose(plane, np.zeros(3), atol=1e-6)
+    depth.fill(0.)
+    assert detect_bowl(image, depth, k, camera, diameter=.155, height=.056) is None
 
 
 def test_rgbd_bowl_without_tag_and_reject_tape_alone():

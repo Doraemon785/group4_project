@@ -14,6 +14,7 @@ from sensor_msgs.msg import Imu, PointCloud2
 from sensor_msgs_py.point_cloud2 import read_points_numpy
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
+from action_msgs.srv import CancelGoal
 from nav2_msgs.action import BackUp, DriveOnHeading, NavigateToPose, Spin
 from nav2_msgs.srv import ClearEntireCostmap
 from rcl_interfaces.msg import Log
@@ -29,7 +30,11 @@ from tony_slam_traffic.footprint import padded_radius, swept_free
 from tony_slam_arm.field_keepout import FieldKeepout
 from tony_slam_arm.parking import observed_bay
 from tony_slam_arm.field_targets import docking_pose, place_target_from_square
-from tony_slam_arm.finger_vision import finger_surfaces
+from tony_slam_arm.finger_vision import FINGER_LINKS, finger_surfaces, jaw_target_angles
+try:
+    from measure_base_turn import GyroAngle, HANDOFF_TURN_PID, gyro_sample
+except ModuleNotFoundError:  # Source tree loaded with runpy.
+    from scripts.measure_base_turn import GyroAngle, HANDOFF_TURN_PID, gyro_sample
 
 
 def straight_pick_fits(dx, dy, heading, distance, side_room):
@@ -60,6 +65,69 @@ class YawPID:
         return float(np.clip(pd + self.ki * self.integral, -limit, limit))
 
 
+class InsertionHeading:
+    """Track the stem between the jaws for pickup, hold the travel axis for placement."""
+    def __init__(self, request, heading, bias, *, visual, started, deadband):
+        self.visual = visual
+        self.deadband = deadband
+        self.image_stamp = started
+        self.bearing = self.turn_error = None
+        self.token = request['token']
+        self.target = math.atan2(request['axis'][1], request['axis'][0])
+        self.initial_error = angle_difference(self.target, heading)
+        self.gyro = GyroAngle(bias) if bias is not None and not visual else None
+        self.pid = YawPID(HANDOFF_TURN_PID)
+        self.used_stamp = None
+        self.last_omega = None
+        self.reanchor = False
+        self.holding = False
+
+    def observe(self, stamp, raw):
+        if self.gyro.previous is not None and stamp <= self.gyro.previous[0]:
+            return False
+        try:
+            self.gyro.update(stamp, raw)
+        except RuntimeError:
+            # GyroAngle rejects long gaps. Never integrate across the missing interval.
+            self.gyro = GyroAngle(self.gyro.bias)
+            self.gyro.update(stamp, raw)
+            self.reanchor = True
+        return True
+
+    def command(self, heading, rate, now, limit):
+        if self.visual:
+            stamp = self.image_stamp if self.bearing is not None else None
+        elif self.gyro is not None:
+            stamp = self.gyro.previous[0] if self.gyro.previous is not None else None
+        else:
+            stamp = now  # Simulated placement uses the measured chassis pose.
+        if stamp is None or stamp == self.used_stamp:
+            self.holding = True
+            self.pid.previous_time = None
+            return self.last_omega
+        self.used_stamp = stamp
+        self.holding = False
+        if self.visual:
+            error = self.turn_error
+        elif self.gyro is not None:
+            rate = self.gyro.previous[1]
+            if self.reanchor:
+                self.initial_error = angle_difference(self.target, heading)
+                self.gyro.angle = 0.
+                self.pid.reset()
+                self.reanchor = False
+            error = angle_difference(self.initial_error, self.gyro.angle)
+        else:
+            error = angle_difference(self.target, heading)
+        # Apply the pickup tolerance at the jaws, before converting to base yaw.
+        if abs(self.bearing if self.visual else error) <= self.deadband + 1.e-12:
+            self.pid.reset()
+            self.last_omega = 0.
+        else:
+            self.last_omega = self.pid.command(error, rate, now, limit)
+        return self.last_omega
+
+
 class CourseMission(TopologicalMission):
     def __init__(self):
         super().__init__()
@@ -87,6 +155,7 @@ class CourseMission(TopologicalMission):
         self.gyro_calibration_token = uuid.uuid4().hex if self.real and self.motion and self.field else None
         self.gyro_calibration_request = None
         self.gyro_time = None
+        self.insert_heading = None
         if self.real:
             self.create_subscription(Imu, '/imu/data', self.observe_gyro, qos_profile_sensor_data)
             if self.gyro_calibration_token is not None:
@@ -115,6 +184,8 @@ class CourseMission(TopologicalMission):
             self.keepout = FieldKeepout(self, field_config)
             self.gimbal_state = {}
             self.gimbal_time = 0.
+            self.grasp_tcp_offset = field_config['arm']['grasp_tcp_offset']
+            self.create_subscription(String, '/course/grasp_observation', self.insert_observation, 5)
             self.insert_done = self.create_publisher(String, '/course/base_insert_done', 5)
             self.field_marks = self.create_publisher(MarkerArray, '/course/field_targets', latched())
             self.create_subscription(String, '/course/tag_observation', self.tag_observed, 5)
@@ -132,7 +203,8 @@ class CourseMission(TopologicalMission):
         self.clear_workstations()
         self.control=self.create_publisher(String,'/course/control',10);self.course_state=self.create_publisher(String,'/course/state',latched())
         self.target_pub=self.create_publisher(String,'/course/target',latched());self.dock_pub=self.create_publisher(Twist,'/course/dock_cmd_vel',10)
-        self.arm_clients={op:self.create_client(Trigger,'/course/arm/'+op) for op in ['pick','place','stow','cancel','confirm_place']}
+        self.arm_clients={op:self.create_client(Trigger,'/course/arm/'+op) for op in ['pick','place','stow','confirm_place']}
+        self.cancel_arm_goal = self.create_client(CancelGoal, '/course/arm/cancel_goal')
         if self.field:
             self.gimbal_home_client = self.create_client(Trigger, '/course/gimbal/home')
         self.create_subscription(String,'/course/observations',self.observed,5)
@@ -168,6 +240,7 @@ class CourseMission(TopologicalMission):
         self.waiting_corner_station = None
         self.completed = []
         self.station = self.operation = self.arm_future = None
+        self.owned_arm_request = None
         self.stage_time = 0.
         self.mode = 'hold'
         self.dock_command = Twist()
@@ -209,6 +282,7 @@ class CourseMission(TopologicalMission):
         self.turn_retry_at = 0.
         self.station_handoff_complete = False
         self.align_point = self.tag_stamp = self.pick_lookahead_odom = self.finished_insert = None
+        self.insert_heading = None
 
     def resume_pick_dock(self, _, response):
         checkpoint = self.pick_dock_checkpoint
@@ -273,7 +347,7 @@ class CourseMission(TopologicalMission):
             return response
         self.mode = 'hold'
         self.dock_command = Twist()
-        self.arm_future = client.call_async(Trigger.Request())
+        self.arm_future = self.owned_arm_request = client.call_async(Trigger.Request())
         self.active = True
         self.phase = 'running'
         self.transition('retry_pick')
@@ -570,14 +644,39 @@ class CourseMission(TopologicalMission):
                 target['position'] = [*square['position'][:2], target['position'][2]]
             self.record_place_bowl(target, obs['stamp'])
     def arm_update(self,m):self.arm_state=json.loads(m.data);self.arm_time=ros_seconds(self)
+    def insert_observation(self, msg):
+        steering = self.insert_heading
+        if steering is None or not steering.visual:
+            return
+        try:
+            obs = json.loads(msg.data)
+            stamp = float(obs['stamp'])
+            if (obs.get('finger_source') != ('rgbd' if self.real else 'tf')
+                    or obs.get('frame') != 'base_link'
+                    or stamp <= steering.image_stamp
+                    or not -1.e-9 <= ros_seconds(self) - stamp <= self.gimbal_observation_timeout
+                    or tuple(f['link'] for f in obs['fingers']) != FINGER_LINKS):
+                return
+            bearing, turn = jaw_target_angles(obs, self.grasp_tcp_offset)
+        except (KeyError, ValueError, TypeError, IndexError):
+            return
+        steering.image_stamp = stamp
+        steering.bearing, steering.turn_error = bearing, turn
+
     def observe_gyro(self, msg):
-        raw = msg.angular_velocity.z
-        if math.isfinite(raw) and msg.angular_velocity_covariance[0] != -1:
-            self.measured_yaw_rate = raw - (self.gyro_bias if self.gyro_bias is not None else 0.)
-            self.gyro_time = ros_seconds(self)
+        try:
+            stamp, raw = gyro_sample(msg)
+        except RuntimeError:
+            self.gyro_time = None
+            return
+        if (self.insert_heading is not None and self.insert_heading.gyro is not None
+                and not self.insert_heading.observe(stamp, raw)):
+            return
+        self.measured_yaw_rate = raw - (self.gyro_bias if self.gyro_bias is not None else 0.)
+        self.gyro_time = ros_seconds(self)
 
     def gyro_steering_ready(self):
-        return not self.real or (self.gyro_time is not None and ros_seconds(self) - self.gyro_time <= .4)
+        return not self.real or (self.gyro_time is not None and -1.e-9 <= ros_seconds(self) - self.gyro_time <= .4)
 
     def initialize_gyro(self):
         if self.gyro_bias is not None or self.active or self.phase != 'idle':
@@ -695,7 +794,7 @@ class CourseMission(TopologicalMission):
         client = self.arm_clients['stow']
         if self.arm_future is None:
             if client.service_is_ready():
-                self.arm_future = client.call_async(Trigger.Request())
+                self.arm_future = self.owned_arm_request = client.call_async(Trigger.Request())
                 self.message = '起步前等待本次收臂执行完成'
             else:
                 self.message = '起步前等待机械臂收臂服务'
@@ -715,7 +814,7 @@ class CourseMission(TopologicalMission):
         if self.arm_state.get('stow_id') != reply.message:
             return
         if self.arm_state.get('phase') == 'stowed' and not self.arm_state.get('busy'):
-            self.arm_future = None
+            self.arm_future = self.owned_arm_request = None
             self.transition(self.first_driving_stage())
             self.message = '收臂完成，开始外圈导航'
         elif self.arm_state.get('phase') == 'canceled':
@@ -740,8 +839,7 @@ class CourseMission(TopologicalMission):
                 pose.header.stamp = self.get_clock().now().to_msg()
                 pose.pose.position.x, pose.pose.position.y = x, y
                 pose.pose.orientation.z, pose.pose.orientation.w = math.sin(heading/2), math.cos(heading/2)
-                # This is the configured pose itself, with no alternate point,
-                # course-side arrival tolerance, or post-arrival rotation.
+                # Keep the configured Nav2 goal. Check final heading only after stopping.
                 self.direct_future = self.nav.send_goal_async(NavigateToPose.Goal(
                     pose=pose, behavior_tree=self.pickup_view_tree))
                 self.direct_target, self.direct_yaw = (x, y), heading
@@ -764,15 +862,35 @@ class CourseMission(TopologicalMission):
                 self.mode = 'hold'
                 self.still_since_ns = self.still_last_ns = None
                 self.transition('pickup_view_settle')
-                self.message = '等待底盘停稳后识别取物区'
+                self.message = '取物观察点已到，等待底盘停稳后核对朝向'
             return
         self.mode = 'hold'
         if stage == 'pickup_view_settle':
-            if not self.stopped_on_odometry():
+            if not self.stopped_on_odometry() or ros_seconds(self) < self.turn_retry_at:
                 return
+            _, actual = self.pose()
+            target = self.pickup_view[2]
+            error = angle_difference(target, actual)
+            tolerance = math.radians(self.docking['pickup_view_trim_tolerance_deg'])
+            if not math.isfinite(error):
+                self.message = '取物观察点等待有效地图朝向'
+                return
+            if abs(error) > tolerance + 1.e-12:
+                if self.real and (self.gyro_bias is None or not self.gyro_steering_ready()):
+                    self.message = '取物观察点精转等待已校准的陀螺仪反馈'
+                    return
+                odom = matrix(self.tf.lookup_transform('odom', 'base_link', Time()))
+                if not self.station_turn_clear(odom, error):
+                    self.message = '取物观察点精转等待转向路径畅通'
+                    return
+                # The correction is relative. Never send an absolute map yaw as an odom turn.
+                self.start_station_view_turn('pickup_view', error, math.atan2(odom[1, 0], odom[0, 0]) + error)
+                return
+            self.get_logger().info(f'PICK_VIEW_ALIGNED target={math.degrees(target):.3f}° '
+                                   f'actual={math.degrees(actual):.3f}° error={math.degrees(error):+.3f}°')
             self.pickup_detect_after = ros_seconds(self)
             self.transition('pickup_view_search')
-            self.message = '底盘已停稳，开始识别取物区'
+            self.message = f'取物观察点已停稳，朝向误差 {math.degrees(error):+.2f}°，开始识别取物区'
             return
         if stage == 'pickup_bowl_view':
             # A valid tag preempts the observation approach. The old Nav2
@@ -846,6 +964,8 @@ class CourseMission(TopologicalMission):
 
     def heartbeat(self):
         safe = self.active and not self.controller_timing and self.arm_state.get('phase') not in ('failed', 'feedback_hold')
+        if not safe:
+            self.insert_heading = None
         if not safe or self.mode == 'hold':
             self.yaw_pid.reset()
         control = {'mode': self.mode if safe else 'hold', 'chassis_only': self.uses_chassis_outline()}
@@ -904,8 +1024,6 @@ class CourseMission(TopologicalMission):
             gimbal_track=searching or track_place or hint is not None or (tracking and self.arm_state.get('phase') not in ('recenter_after_stow','carry_pose','carrying')),
             gimbal_hold=tracking and self.course_stage == 'manipulate')
         state.update(pickup_camera)
-        if self.active and getattr(self, 'real', False) and self.operation == 'place' and place_arm_phase == 'release_retreat':
-            state['gimbal_home'] = True
         if getattr(self, 'pickup_view', None) is not None:
             state.update(gimbal_scan_station=None, gimbal_scan_disabled=True)
             if (not self.active or self.course_stage in
@@ -925,6 +1043,7 @@ class CourseMission(TopologicalMission):
             self.mission_timer.reset()
 
     def transition(self,stage):
+        self.insert_heading = None
         station_straight = self.field and stage == 'dock' and self.operation == 'pick'
         if stage == 'dock' and self.operation == 'place':
             self.place_axis_odom = None
@@ -948,6 +1067,7 @@ class CourseMission(TopologicalMission):
         self.course_stage=stage;self.stage_time=self.get_clock().now().nanoseconds/1e9;self.dock_command=Twist()
         self.get_logger().info('COURSE '+stage)
     def stop_children(self):
+        self.insert_heading = None
         self.set_mission_period(self.MISSION_PERIOD)
         if getattr(self, 'recovery', None) and self.recovery['action']:
             self.stopping_recovery = self.recovery['action']
@@ -962,7 +1082,25 @@ class CourseMission(TopologicalMission):
         elif getattr(self,'direct_future',None):
             self.direct_future.add_done_callback(lambda f: f.result().cancel_goal_async()
                                                  if f.result() and f.result().accepted else None)
-        if hasattr(self,'arm_clients') and self.arm_clients['cancel'].service_is_ready():self.arm_clients['cancel'].call_async(Trigger.Request())
+        # A delayed service reply must never cancel a subsequent manual stow.
+        pending, self.owned_arm_request = self.owned_arm_request, None
+        if pending is not None:
+            if pending.done():
+                self.cancel_arm_request(pending)
+            else:
+                pending.add_done_callback(self.cancel_arm_request)
+
+    def cancel_arm_request(self, future):
+        try:
+            reply = future.result()
+            if not reply or not reply.success:
+                return
+            request = CancelGoal.Request()
+            request.goal_info.goal_id.uuid = list(uuid.UUID(reply.message).bytes)
+            self.cancel_arm_goal.call_async(request)
+        except Exception as error:
+            self.get_logger().error(f'课程机械臂取消请求未发出：{error}')
+
     def fail(self,message):
         self.stop_children()
         super().fail(message)
@@ -996,26 +1134,62 @@ class CourseMission(TopologicalMission):
         return swept_free(self.local_grid,self.footprint,p,a,np.empty((0,2)),turn=command.angular.z*.5,travel=command.linear.x*.5,padding=.006)
     def insert_with_base(self, request):
         self.dock_command = Twist()
+        self.mode = 'hold'
+        now = ros_seconds(self)
+        if not 0. <= now - self.odom_time <= .5:
+            self.insert_heading = None
+            self.message = '工位进退等待新里程计，保持停车'
+            return
         pose = matrix(self.tf.lookup_transform('odom', 'base_link', Time()))
         position = pose[:2, 3]
         direction = request.get('direction', 1)
         remaining = direction * float((request['goal'] - position) @ request['axis'])
         if remaining <= 0. or self.finished_insert == request['token']:
             self.finished_insert = request['token']
-            self.mode = 'hold'
+            self.insert_heading = None
+            self.set_mission_period(self.MISSION_PERIOD)
             if self.speed <= .002:
                 self.insert_done.publish(String(data=request['token']))
             return
-        heading = math.atan2(pose[1, 0], pose[0, 0])
-        if self.local_grid is None:
-            return
-        outline = self.footprint if self.arm_state.get('phase') == 'pregrasp_retreat' else chassis_footprint()
-        if not swept_free(self.local_grid, outline, position, heading,
-                          np.empty((0, 2)), travel=direction * remaining, padding=.006):
-            self.fail('工位直行路径被局部代价地图阻挡，底盘保持停止')
-            return
+        speed = direction * min(self.docking['insert_speed'], max(.003, remaining))
+        omega = 0.
+        if direction > 0:
+            # Final pickup and placement insertions use odometry and steering only.
+            heading = math.atan2(pose[1, 0], pose[0, 0])
+            self.set_mission_period(.05)
+            visual = self.arm_state.get('phase') == 'base_insert'
+            if self.insert_heading is None or self.insert_heading.token != request['token']:
+                self.insert_heading = None
+                if not visual and self.real and (self.gyro_bias is None or not self.gyro_steering_ready()):
+                    self.message = '前插等待本段首次有效陀螺仪反馈'
+                    return
+                self.insert_heading = InsertionHeading(
+                    request, heading, self.gyro_bias if self.real else None,
+                    visual=visual, started=now, deadband=math.radians(self.docking['insert_deadband_deg']))
+            steering = self.insert_heading
+            rate = self.measured_yaw_rate
+            if visual and self.real and (self.gyro_bias is None or not self.gyro_steering_ready()):
+                rate = 0.  # The gyro supplies damping only. Vision determines the steering error.
+            omega = steering.command(heading, rate, now, self.docking['insert_yaw_limit'])
+            if omega is None:
+                self.message = ('前插等待本段同帧物块和双指' if visual else '前插等待本段首次有效陀螺仪反馈')
+                return
+            action = '沿用上次航向指令' if steering.holding else '航向修正'
+            detail = f'夹爪偏角 {math.degrees(steering.bearing):+.2f}°，' if visual else ''
+            self.message = f'前插剩余 {remaining*1000:.1f} mm，{detail}{action} {math.degrees(omega):+.2f}°/s'
+        else:
+            self.insert_heading = None
+            if self.local_grid is None:
+                return
+            heading = math.atan2(pose[1, 0], pose[0, 0])
+            outline = self.footprint if self.arm_state.get('phase') == 'pregrasp_retreat' else chassis_footprint()
+            if not swept_free(self.local_grid, outline, position, heading, np.empty((0, 2)),
+                              travel=direction * remaining, padding=.006):
+                self.fail('工位后退路径被局部代价地图阻挡，底盘保持停止')
+                return
         self.mode = 'dock'
-        self.dock_command.linear.x = direction * min(self.docking['insert_speed'], max(.003, remaining))
+        self.dock_command.linear.x = speed
+        self.dock_command.angular.z = omega
 
     def planner_log(self, msg):
         if msg.name.rsplit('.', 1)[-1] == 'planner_server' and 'starting point in lethal space' in msg.msg.lower():
@@ -1164,12 +1338,13 @@ class CourseMission(TopologicalMission):
 
     def start_station_view_turn(self, kind, turn, heading, *, fixed=False, align_down=False):
         request = dict(token=uuid.uuid4().hex, turn_deg=math.degrees(turn))
-        if align_down:
+        if align_down or kind == 'pickup_view':
             request['kind'] = 'handoff_align'  # Native trim PID with its normal gyro and settling behavior.
         self.station_view_turn = dict(request=request, heading=heading, kind=kind, fixed=fixed, align_down=align_down)
         self.mode = 'dock'
         self.dock_command = Twist()
-        self.message = (f'左下角朝下精转 {request["turn_deg"]:+.1f}°' if align_down else
+        self.message = (f'取物观察点精转 {request["turn_deg"]:+.2f}°' if kind == 'pickup_view' else
+                        f'左下角朝下精转 {request["turn_deg"]:+.1f}°' if align_down else
                         f'置物观察转向 {request["turn_deg"]:+.1f}°' if fixed else
                         f'工位不在视野内，底盘转向 {request["turn_deg"]:+.1f}°')
         self.get_logger().info('STATION_VIEW_TURN ' + json.dumps(dict(request, kind=kind, align_down=align_down)))
@@ -2146,6 +2321,17 @@ class CourseMission(TopologicalMission):
             self.station_view_turn = None
             self.mode = 'hold'
             self.get_logger().info('STATION_VIEW_TURN_RESULT ' + json.dumps(result))
+            if turn['kind'] == 'pickup_view':
+                # A successful or timed-out relative turn is never proof of map alignment.
+                self.still_since_ns = self.still_last_ns = None
+                if result.get('retryable_feedback'):
+                    self.turn_retry_at = ros_seconds(self) + .5
+                    self.message = '观察点精转反馈中断，停稳后重新核对朝向'
+                elif 'error' in result:
+                    self.fail('取物观察点精转失败：' + result['error'])
+                else:
+                    self.message = '观察点精转结束，等待停稳并复核地图朝向'
+                return
             if result.get('retryable_feedback'):
                 self.station_view_turned.discard(turn['kind'])
                 self.station_view_retry = turn['kind']
@@ -2419,7 +2605,7 @@ class CourseMission(TopologicalMission):
             publish_json(self.target_pub, self.station)
             client = self.arm_clients[self.operation]
             if client.service_is_ready() and self.arm_state.get('target_stamp') == self.station['stamp']:
-                self.arm_future = client.call_async(Trigger.Request())
+                self.arm_future = self.owned_arm_request = client.call_async(Trigger.Request())
                 self.transition('manipulate')
             return True
         return False
@@ -2618,7 +2804,8 @@ class CourseMission(TopologicalMission):
             publish_json(self.target_pub,self.station)
             client=self.arm_clients[self.operation]
             if not client.service_is_ready():return
-            self.arm_future=client.call_async(Trigger.Request());self.transition('manipulate')
+            self.arm_future = self.owned_arm_request = client.call_async(Trigger.Request())
+            self.transition('manipulate')
         elif stage=='manipulate':
             self.mode='hold'
             if self.field:
@@ -2629,6 +2816,10 @@ class CourseMission(TopologicalMission):
                     return
                 if phase == 'grasp_rise':
                     self.message = '取物：底盘已停车，夹爪正在上升'
+                elif phase == 'grasp_wrist_settle':
+                    self.message = '取物：等待机械臂连续稳定 3 秒，再复核夹爪高度'
+                elif phase == 'grasp_wrist':
+                    self.message = '取物：底盘保持停车，腕关节正在补偿夹爪高度'
                 elif phase == 'grasp_rise_readback':
                     self.message = '取物：等待关节反馈确认夹爪已到抓取高度'
                 elif phase == 'vision_align':
@@ -2644,6 +2835,7 @@ class CourseMission(TopologicalMission):
                 self.arm_future=None
             expected='carrying' if self.operation=='pick' else 'released'
             if self.field and self.arm_future is None and self.arm_state.get('phase') == 'redock_required':
+                self.owned_arm_request = None
                 if self.consume_pick_realign(self.arm_state.get('pick_realign_stamp')):
                     return
                 if self.pick_redocked:
@@ -2659,6 +2851,7 @@ class CourseMission(TopologicalMission):
                         self.transition('dock')
                 return
             if self.arm_future is None and self.arm_state.get('phase')==expected and not self.arm_state.get('busy',True):
+                self.owned_arm_request = None
                 if self.field and self.operation == 'place':
                     self.completed.append('place')
                     self.mode = 'hold'

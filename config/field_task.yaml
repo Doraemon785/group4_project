@@ -26,15 +26,18 @@ docking:
   pickup_exit_clearance: 0.45
   position_tolerance: 0.050  # planar distance from the docking goal, pick and place
   center_pid: [0.8, 0.3, 0.1]
-  insert_speed: 0.020  # m/s, straight chassis travel with the open arm held level
+  insert_speed: 0.020  # m/s, chassis travel with the arm held level
+  insert_yaw_limit: 0.10  # rad/s, forward steering corrections
+  insert_deadband_deg: 0.2  # absolute jaw bearing for pickup, heading error for placement
   pick_control_period: 0.15  # seconds between pickup visual steering updates
   pick_corner_search_seconds: 5.0  # stationary observation before each right turn
   pick_lookahead: 0.10  # distance ahead of the chassis projection on the selected face normal (m)
   place_lookahead: 0.10  # distance ahead of the chassis projection on the bowl approach line (m)
   pick_straight_distance: 0.05  # Approach standoff allowance (m); manipulation commands the actual insertion.
-  place_straight_distance: 0.10  # Added to place standoff and commanded after lowering/waist alignment.
+  place_straight_distance: 0.10  # Nav2 standoff allowance only (m). Actual insertion uses the measured bowl and load.
   pickup_view_xy_tolerance: 0.10
   pickup_view_yaw_tolerance_deg: 30.0
+  pickup_view_trim_tolerance_deg: 5.0  # map heading after Nav2 and each stopped gyro turn
   return_xy_tolerance: 0.15
   return_yaw_tolerance_deg: 10.0
   pick_handoff_position_tolerance: 0.05  # Nav2 goal radius (m) in the full field course
@@ -57,8 +60,12 @@ arm:
   pregrasp_pitch_limit_deg: 15.0  # relative to gravity-level, before insertion
   preset_retreat_margin: 0.020  # extra gap behind the front plane before real-arm deployment (m)
   pregrasp_seed: [0, 1.69, -0.42, -1.25]
-  grasp_rise: 0.025  # TCP rises this far in base_link before the chassis starts insertion (m).
-  grasp_rise_tolerance: 0.002  # Maximum measured TCP height error before chassis insertion (m).
+  grasp_rise: 0.016  # TCP rises this far in base_link before the chassis starts insertion (m).
+  grasp_rise_tolerance: 0.002  # Correct with the wrist at or above this absolute TCP height error (m).
+  grasp_wrist_stable_seconds: 3.0  # Continuous feedback before each wrist correction.
+  grasp_wrist_stable_span: 0.003  # Maximum per-axis peak-to-peak excursion (rad).
+  grasp_wrist_limit_deg: 10.0  # Total correction from the first post-lift wrist reading.
+  grasp_wrist_attempts: 3
   grasp_rise_scaling: 0.90  # MoveIt velocity/acceleration scaling for this lift only.
   visual_waist_center_tolerance: 0.003  # Maximum observed stem-to-jaw midpoint error (m).
   grasp_tcp_offset: 0.010  # TCP stops this far before the stem centre.

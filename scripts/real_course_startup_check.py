@@ -2,8 +2,6 @@
 """Reuse or start the managed course and check actual feedback, not just node names."""
 import argparse
 import json
-import subprocess
-from pathlib import Path
 from time import monotonic
 
 import rclpy
@@ -49,8 +47,10 @@ class Check:
     def session(self):
         return self.data.get(SESSION, {})
 
-    def ensure_idle(self):
-        self.wait(lambda: MISSION in self.data, 3)
+    def ensure_idle(self, require_mission=False):
+        self.wait(lambda: MISSION in self.data, 5)
+        if require_mission and self.data.get(MISSION, {}).get('active') is not False:
+            raise RuntimeError('未确认现有任务空闲，保留当前课程。')
         if self.data.get(MISSION, {}).get('active'):
             raise RuntimeError('课程已有任务在运行，请先在 RViz 取消。')
 
@@ -71,28 +71,12 @@ class Check:
             raise RuntimeError('未收到实时数据 ' + ', '.join(missing()))
         print('里程计、IMU、雷达、RGB-D、云台和 JTC 均收到反馈。', flush=True)
 
-    def start_or_recover(self):
+    def check_course(self):
+        # Only systemd on the robot may create the real manager.
         reset = self.node.create_client(Trigger, '/traffic/test/reset')
-        self.wait(lambda: SESSION in self.data, 3)
+        self.wait(lambda: SESSION in self.data, 8)
         previous = self.session()
-        proc = None
-        manager_log = None
-        if not previous:
-            if reset.service_is_ready():
-                raise RuntimeError('发现课程复位服务，但收不到状态，未创建第二个实例。')
-            logs = Path.home()/'.local/state/tony_slam'
-            logs.mkdir(parents=True, exist_ok=True)
-            manager_log = logs/'real_course_startup.log'
-            command = ['ros2', 'run', 'tony_slam', 'traffic_session_manager.py', '--ros-args']
-            for parameter in ('topology:=true', 'full_course:=true', 'real:=true',
-                              'gui:=false', 'rviz:=true', 'map_view:=true',
-                              'use_surveyed_field:=true', 'enable_motion:=true',
-                              'arm_execution:=sparse_jtc', 'autostart_mission:=false'):
-                command.extend(('-p', parameter))
-            with manager_log.open('a') as log:
-                proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log,
-                                        stderr=subprocess.STDOUT, start_new_session=True)
-        elif previous.get('phase') == 'error':
+        if previous.get('phase') == 'error':
             self.ensure_idle()
             if not self.wait(reset.service_is_ready, 5):
                 raise RuntimeError('课程复位服务未响应')
@@ -103,8 +87,6 @@ class Check:
                 raise RuntimeError(future.result().message)
 
         def outcome():
-            if proc and proc.poll() is not None:
-                raise RuntimeError(f'课程管理器退出，请查看 {manager_log}')
             status = self.session()
             if previous.get('phase') == 'error' and status.get('generation') == previous['generation']:
                 return False
@@ -114,7 +96,7 @@ class Check:
         status = self.session()
         if not outcome() or status.get('phase') != 'ready':
             raise RuntimeError(f"课程未就绪（{status.get('phase', '未发现')}）"
-                               f"{status.get('error', '')}\n日志 {status.get('log_path') or manager_log}")
+                               f"{status.get('error', '')}\n日志 {status.get('log_path') or 'journalctl --user -u tony-course-compute'}")
         if not self.wait(lambda: self.data.get(MISSION, {}).get('ready') is True and
                          self.data[MISSION].get('active') is False, 10):
             raise RuntimeError('课程管理器已就绪，但任务节点没有报告待命')
@@ -131,16 +113,25 @@ class Check:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--preflight', action='store_true')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--preflight', action='store_true')
+    group.add_argument('--require-idle', action='store_true')
+    group.add_argument('--sensors', action='store_true')
+    group.add_argument('--unowned', action='store_true')
     args = parser.parse_args()
     rclpy.init()
     node = rclpy.create_node('real_course_startup_check')
     try:
         check = Check(node)
-        check.ensure_idle()
-        if not args.preflight:
+        if args.sensors:
             check.sensors()
-            check.start_or_recover()
+        elif args.unowned:
+            if check.wait(lambda: SESSION in check.data or MISSION in check.data, 4):
+                raise RuntimeError('域 129 已有课程，未启动重复控制器。')
+        elif args.preflight or args.require_idle:
+            check.ensure_idle(args.require_idle)
+        else:
+            check.check_course()
     except RuntimeError as error:
         parser.exit(1, f'{error}\n')
     finally:

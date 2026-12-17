@@ -72,21 +72,29 @@ def course_descriptions(share):
     return physical, ET.tostring(robot, encoding='unicode'), ET.tostring(semantic, encoding='unicode')
 
 
-def stack(share, motion, arm_view_params=''):
+def _moveit_config(share, name):
+    return yaml.safe_load((share / 'config/moveit' / (name + '.yaml')).read_text())
+
+
+def arm_model(share, arm_view_params):
     physical, planning, semantic = course_descriptions(share)
 
-    def load(name):
-        return yaml.safe_load((share / 'config/moveit' / (name + '.yaml')).read_text())
-
-    kinematics = load('kinematics')
+    kinematics = _moveit_config(share, 'kinematics')
     kinematics['arm']['position_only_ik'] = False
-    limits = load('joint_limits')
+    limits = _moveit_config(share, 'joint_limits')
     write_arm_view_params(arm_view_params, planning, semantic, kinematics, limits)
-    ompl = load('ompl_planning')
+    return physical, planning, semantic, kinematics, limits
+
+
+def stack(share, motion, arm_view_params=''):
+    physical, planning, semantic, kinematics, limits = arm_model(share, arm_view_params)
+
+    ompl = _moveit_config(share, 'ompl_planning')
     ompl['arm']['longest_valid_segment_fraction'] = .001
     ompl['pick_waist'] = dict(ompl['arm'])
+    ompl['pick_wrist'] = dict(ompl['arm'])
     ompl['path_tolerance'] = .002
-    execution = load('trajectory_execution')
+    execution = _moveit_config(share, 'trajectory_execution')
     execution['trajectory_execution']['allowed_start_tolerance'] = 0.0
     execution['trajectory_execution']['execution_duration_monitoring'] = False
     return [
@@ -107,6 +115,6 @@ def stack(share, motion, arm_view_params=''):
               'robot_description_planning': limits, 'planning_pipelines': ['ompl'],
               'default_planning_pipeline': 'ompl', 'ompl': ompl,
               'capabilities': 'tony_slam/PickPathPreview'},
-             load('sparse_jtc_moveit_controllers'), execution],
+             _moveit_config(share, 'sparse_jtc_moveit_controllers'), execution],
              remappings=[('joint_states', '/robot_joint_states')], output='screen'),
     ]

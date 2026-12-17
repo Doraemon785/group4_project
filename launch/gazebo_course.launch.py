@@ -101,6 +101,7 @@ def _prepare_scene(context):
             # The level pregrasp passes close to the chassis and the workpiece.
             ompl['arm']['longest_valid_segment_fraction'] = .001
             ompl['pick_waist'] = dict(ompl['arm'])
+            ompl['pick_wrist'] = dict(ompl['arm'])
             ompl['path_tolerance'] = .002
             semantic = ET.fromstring(descriptions['robot_description_semantic'])
             add_field_arm_states(semantic, arm)

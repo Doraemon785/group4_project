@@ -1,4 +1,5 @@
 """Register each URDF finger silhouette to observed RGB-D edges at image time."""
+import math
 import xml.etree.ElementTree as ET
 
 import cv2
@@ -7,6 +8,48 @@ import numpy as np
 from tony_slam_traffic.footprint import origin
 
 FINGER_LINKS = ('px100/left_finger_link', 'px100/right_finger_link')
+
+
+def jaw_station(observation, offset):
+    """Centre between the two measured finger frames at the desired insertion depth."""
+    roots = np.array([np.asarray(finger['transform'])[:3, 3] for finger in observation['fingers']])
+    midpoint = roots.mean(axis=0)
+    axis = np.asarray(observation['tcp_axis'])
+    length = (np.asarray(observation['tcp_origin']) - midpoint) @ axis + offset
+    jaw = midpoint + length * axis
+    if observation.get('finger_source') == 'rgbd':
+        side = np.cross([0., 0., 1.], axis)
+        side /= np.linalg.norm(side)
+        left, right = [np.asarray(finger['points']) @ side for finger in observation['fingers']]
+        jaw += ((left.min() + right.max()) / 2 - jaw @ side) * side
+    return jaw
+
+
+def jaw_target_angles(observation, offset):
+    """Signed bearing at the jaws and equivalent turn around the chassis centre."""
+    axis = np.asarray(observation['tcp_axis'], dtype=float)[:2]
+    norm = np.linalg.norm(axis)
+    if not np.isfinite(norm) or norm < 1.e-9:
+        raise ValueError('No horizontal gripper axis')
+    axis = axis / norm
+    side = np.array([-axis[1], axis[0]])
+    jaw = jaw_station(observation, offset)[:2]
+    target = np.asarray(observation['center'], dtype=float)[:2]
+    if not np.isfinite([jaw, target]).all():
+        raise ValueError('Invalid gripper or workpiece position')
+    forward = float((target - jaw) @ axis)
+    lateral = float((target - jaw) @ side)
+    if forward <= 0.:
+        # At or past the grasp plane, the bearing is singular. Never turn back.
+        return 0., 0.
+    bearing = math.atan2(lateral, forward)
+    # A base turn rotates the jaws too. Solve side·R(-turn)·target = side·jaw
+    # on the forward branch so a short remaining gap cannot amplify a tiny offset.
+    radius = np.linalg.norm(target)
+    if radius <= 0. or target @ axis <= 0. or abs(jaw @ side) > radius:
+        raise ValueError('Target outside forward steering geometry')
+    turn = math.atan2(target @ side, target @ axis) - math.asin((jaw @ side) / radius)
+    return bearing, turn
 
 
 def finger_surfaces(share):
@@ -153,6 +196,94 @@ def alignment_metrics(left, right, center, normal, up, front, height_offset, adv
                 stem_left=float(left_edge+min(0., lateral_advance)-half_stem),
                 stem_right=float(-right_edge-max(0., lateral_advance)-half_stem),
                 front=float(front - (points @ normal).max()))
+
+
+def visible_fingertips(gray, u, v, scale):
+    """Match the exposed tips independently, even if the palm joins their bases.
+
+    Template and search offsets are calibrated in pixels at 380 mm optical
+    range and fx=606. Return measured inner contours, never projected edges.
+    """
+    if not .65 <= scale <= 1.6:
+        return None
+    template = np.zeros((29, 34), np.uint8)
+    cv2.fillPoly(template, [np.array([[21, 6], [24, 7], [25, 28], [0, 28], [5, 14]], np.int32)], 255)
+    template = cv2.resize(template, None, fx=scale, fy=scale)
+    h, w = template.shape
+    contours = []
+    scores = []
+    for sign in (1, -1):
+        tip = template if sign == 1 else template[:, ::-1]
+        cx = u + round((16 - 40*sign)*scale)
+        x0, y0 = max(0, cx-round(50*scale)), max(0, v-round(48*scale))
+        x1, y1 = min(gray.shape[1], cx+round(50*scale)), min(gray.shape[0], v+round(56*scale))
+        if x1-x0 < w or y1-y0 < h:
+            return None
+        corr = cv2.matchTemplate(gray[y0:y1, x0:x1], 255-tip, cv2.TM_CCOEFF_NORMED)
+        _, score, _, (x, y) = cv2.minMaxLoc(corr)
+        x, y = x+x0, y+y0
+        patch = gray[y:y+h, x:x+w]
+        dark, light = np.median(patch[tip > 200]), np.median(patch[tip < 20])
+        if score < .58 or dark > 80 or light-dark < 35:
+            return None
+        scores.append(score)
+        # Look from the open gap outwards for the actual black/bright boundary.
+        rows = np.arange(round(12*scale), h)
+        strip = patch[rows, ::-sign] < dark + .30*(light-dark)
+        start = np.argmax(strip, axis=1)
+        valid = ((start >= 5*scale) & (start <= 13*scale)
+                 & (strip.sum(axis=1) >= 10*scale))
+        if valid.sum() < len(rows)*.50:
+            return None
+        cols = w-1-start if sign == 1 else start
+        contours.append(np.c_[x+cols[valid], y+rows[valid]])
+    left, right = (np.median(p, axis=0) for p in contours)
+    if (sum(scores) < 1.45 or abs(left[1]-right[1]) > 20*scale
+            or not 58*scale < right[0]-left[0] < 99*scale):
+        return None
+    return contours
+
+
+def fingertip_edges(gray, depth, k, distortion, camera, tcp):
+    """Recover each RGB edge's depth from the same scanline inside its finger."""
+    if gray.shape != (480, 640) or depth.shape != gray.shape:
+        return None
+    origin = tcp[:3, 3]
+    optical = camera[:3, :3].T @ (origin - camera[:3, 3])
+    axis = tcp[:2, 0]
+    if optical[2] <= .05 or np.linalg.norm(axis) < .9:
+        return None
+    uv, _ = cv2.projectPoints(optical.reshape(1, 3), np.zeros(3), np.zeros(3), k, distortion)
+    scale = k[0, 0] / 606. * .38 / optical[2]
+    tips = visible_fingertips(gray, *np.rint(uv.ravel()).astype(int), scale)
+    if tips is None:
+        return None
+    axis = axis / np.linalg.norm(axis)
+    side = np.array([-axis[1], axis[0], 0.])
+    edges, pixels = [], []
+    for sign, tip in zip((1, -1), tips):
+        # Stereo often has holes right at the discontinuity. Do not interpolate
+        # from the palm, the opposite finger, the background or a prior frame.
+        cols = tip[:, :1] - sign*np.arange(round(3*scale), round(15*scale))
+        rows = tip[:, 1:2]
+        z = depth[rows, cols]
+        good = (gray[rows, cols] < 85) & (abs(z-optical[2]) < .038)
+        valid = good.sum(axis=1) >= 4
+        if valid.sum() < 6:
+            return None
+        z = np.nanmedian(np.where(good[valid], z[valid], np.nan), axis=1)
+        rays = cv2.undistortPoints(tip[valid].astype(np.float32), k, distortion).reshape(-1, 2)
+        local = (np.c_[rays, np.ones(len(z))]*z[:, None]) @ camera[:3, :3].T + camera[:3, 3] - origin
+        lateral = local @ side
+        keep = ((abs(local[:, :2] @ axis) < .045) & (abs(local[:, 2]) < .04)
+                & (sign*lateral > .006) & (sign*lateral < .055))
+        if keep.sum() < 6 or np.ptp(lateral[keep]) > .006:
+            return None
+        edges.append(float(np.median(lateral[keep]) + origin @ side))
+        pixels.append(tip[valid][keep])
+    if not .036 < edges[0]-edges[1] < .063:
+        return None
+    return side, tuple(edges), pixels
 
 
 def trained_finger_edges(model, bgr, depth, k, distortion, camera, tcp):

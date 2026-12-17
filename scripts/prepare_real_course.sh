@@ -35,3 +35,8 @@ if [[ -n ${TONY_DDS_PROFILE:-} ]]; then
 fi
 export ROS_DOMAIN_ID=129 ROS_LOCALHOST_ONLY=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 export FASTRTPS_DEFAULT_PROFILES_FILE="$runtime/dds.xml"
+python3 scripts/course_dds.py "$runtime/dds.xml" "$runtime/view-dds.xml" "$local_ip"
+if ! ros2 pkg prefix compressed_image_transport >/dev/null 2>&1; then
+    bash scripts/prepare_course_packages.sh "$runtime" view
+    dpkg-deb -x "$runtime/ros-humble-compressed-image-transport.deb" "$runtime/view-plugins"
+fi

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Decode the real course RGB and lossless Z16 depth streams on the workstation."""
+"""Decode onboard RGB-D and compress only the debug images requested by RViz."""
 import cv2
-from cv_bridge import CvBridge
+from cv_bridge import CvBridge, CvBridgeError
 import numpy as np
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
@@ -37,6 +37,33 @@ class CourseCameraTransport(Node):
         self.depth = self.create_publisher(Image, '/course/hardware/depth_raw', latest)
         self.create_subscription(CompressedImage, '/camera_debug/rgb/compressed', self.on_rgb, latest)
         self.create_subscription(CompressedImage, '/course/hardware/depth/compressedDepth', self.on_depth, latest)
+
+        # Humble's image_transport republish subscribes reliably, which cannot
+        # receive our best-effort grasp and bowl overlays. Match both QoS here.
+        self.previews = {topic: self.create_publisher(CompressedImage, topic + '/compressed', latest)
+                         for topic in ('/perception/markers/image', '/course/grasp/image', '/course/bowl/image')}
+        self.inputs = {}
+        self.create_timer(1., self.update_previews)
+
+    def update_previews(self):
+        for topic, output in self.previews.items():
+            if not output.get_subscription_count():
+                if topic in self.inputs:
+                    self.destroy_subscription(self.inputs.pop(topic))
+            elif topic not in self.inputs:
+                self.inputs[topic] = self.create_subscription(
+                    Image, topic, lambda msg, pub=output: self.preview(msg, pub),
+                    QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+
+    def preview(self, msg, output):
+        try:
+            pixels = self.bridge.imgmsg_to_cv2(msg, 'bgr8')
+            ok, jpeg = cv2.imencode('.jpg', pixels, [cv2.IMWRITE_JPEG_QUALITY, 70])
+            if ok:
+                output.publish(CompressedImage(header=msg.header, format='bgr8; jpeg compressed bgr8',
+                                               data=jpeg.tobytes()))
+        except (cv2.error, CvBridgeError, ValueError) as exc:
+            self.get_logger().warning(str(exc), throttle_duration_sec=3.)
 
     def on_rgb(self, msg):
         try:

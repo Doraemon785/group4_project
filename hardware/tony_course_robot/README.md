@@ -22,6 +22,7 @@
 - RPLIDAR 使用 `/dev/rplidar`，串口波特率 256000，帧为 `laser_link`。
 - 云台使用厂商 `PanTiltDriverNode` 的 `/dev/pan_tilt`（ID 1）。关节反馈从 `/joint_states` 重映射到 `/camera_debug/gimbal_joint_states`。
 - RealSense 使用 `realsense2_camera rs_launch.py camera_namespace:=/ camera_name:=dock_camera enable_sync:=true enable_depth:=true align_depth.enable:=true publish_tf:=false rgb_camera.color_profile:=640,480,15 depth_module.depth_profile:=640,480,15`。彩色由 `camera_relay.py` 编码为 JPEG 并转发到 `/camera_debug/rgb/compressed`，对齐的 16 位深度由同一程序无损编码为 PNG 并转发到 `/course/hardware/depth/compressedDepth`。
+- 工作站 Front Camera 直接显示相机 JPEG，Pickup Camera 显示抓取画面。需要查看识别框时在 RViz Displays 勾选 Marker Detection 或 Bowl Detection。叠加图按需编码，JPEG 质量为 70，视觉算法仍使用原始输入。
 - 四轴复用已运行的 `/px100/arm_controller/follow_joint_trajectory` 和厂商 SDK。确认真机关节组模式为 position 后才能实机执行。夹爪使用 SDK 的实际位置反馈与设备角度转换。
 
 真机课程 RViz 的四轴调试面板使用机器人已有的 `tony-arm-mode-refresh`、`tony-arm-voltage` 和 `tony-arm-position-pid` 用户服务。安装器自动写入用户服务和课程面板依赖。下次启动机械臂轨迹后端时将同时请求这三个服务。它们独立运行，因此在关闭整套真机程序时应一并停止。
@@ -43,7 +44,11 @@ bash scripts/start_real_course.sh --supported
 ```
 
 1. 工作站补齐系统包，编译 [仓库内的消息和规划依赖](../../third_party/README.md) 与课程，生成 DDS、URDF、JTC 配置。可先用 `--prepare-only` 单独完成这一步。
-2. 通过 SSH 校验并解压 `build/real-course.tar.gz` 到机器人 `~/tony_course_real/releases/<摘要>/`。补齐 domain_bridge 等依赖，编译机械臂插件并安装用户服务，`current` 指向当前版本。`--deploy-only` 执行到这里为止。首次迁移旧部署或切换不同部署包时，若旧驱动仍在运行，脚本会停止部署，避免卸力。请在安全停机后重试。
-3. SDK 初始化 arm 组 position/time、核实持位，启动 JTC、底盘、相机、云台和雷达。已正常持位且驱动运行时可省略 `--supported`。工作站验证反馈后打开课程和地图 RViz，任务保持待命。启动日志位于 `~/.local/state/tony_slam/real_course_startup.log`。
+2. 通过 SSH 校验并解压 `build/real-course.tar.gz` 到机器人 `~/tony_course_real/releases/<摘要>/`。补齐 domain_bridge 等依赖，编译机械臂插件并安装用户服务，`current` 指向当前版本。`--deploy-only` 执行到这里为止。首次迁移旧部署或切换不同硬件驱动包时，若旧驱动仍在运行，脚本会停止部署，避免卸力。请在安全停机后重试。
+3. SDK 初始化 arm 组 position/time、核实持位，启动 JTC、底盘、相机、云台和雷达。已正常持位且驱动运行时可省略 `--supported`。机器人自己检查传感器、机械臂与课程就绪状态，保持待命。工作站显示两个 RViz 窗口。
+
+课程包 `build/real-compute.tar.gz` 单独部署到机器人 `~/tony_course_real/compute/<摘要>/`，由车端用 `TONY_ONBOARD=ON` 编译。机器人和工作站都用 Jammy amd64，打包时从工作站的 ROS apt 源校验并取出激光滤波等依赖，车端解包到独立目录。驱动文件一致时沿用当前驱动。同版课程服务可复用，替换运行中的课程前需确认车端任务空闲。
+
+车端运行 `journalctl --user -u tony-course-compute` 查看常驻管理器，每轮课程日志在车端 `/tmp/tony_traffic_sessions/*/generation-*.log`。RViz 的复位请求由车端管理器执行。工作站用 `bash scripts/start_real_course.sh --view-only` 单独重启 `tony-course-view`。关闭界面或 SSH 连接不会取消车端任务，停止任务请使用「取消任务」。
 
 默认连接 `tony@192.168.1.129`，用 `TONY_ROBOT_SSH` 指定用户名和 IPv4 地址。多网卡或离线打包可设置 `TONY_LOCAL_IP`。自定义 `TONY_DDS_PROFILE` 会随部署包复制到机器人，勿包含凭据。`TONY_JOBS` 控制编译并行度。`TONY_NO_APT=1` 只检查缺包，不安装。

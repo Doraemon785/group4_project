@@ -81,3 +81,19 @@ def test_release_is_reproducible_and_contains_runtime_inputs(tmp_path):
                 'hardware/tony_course_robot/units/tony-arm-slider-sdk.service',
                 'hardware/tony_course_robot/install_release.sh'} <= names
         assert not any('artifacts/' in path or '__pycache__' in path for path in names)
+
+
+def test_viewer_preview_keeps_stamp_and_color():
+    from unittest.mock import Mock
+    from types import SimpleNamespace
+    from cv_bridge import CvBridge
+    bridge = CvBridge()
+    data = np.full((32, 32, 3), (25, 110, 220), dtype=np.uint8)
+    image = bridge.cv2_to_imgmsg(data, 'bgr8')
+    image.header.stamp.sec = 45
+    output = Mock()
+    transport.CourseCameraTransport.preview(SimpleNamespace(bridge=bridge), image, output)
+    preview, = output.publish.call_args.args
+    assert preview.header == image.header
+    assert preview.format == 'bgr8; jpeg compressed bgr8'
+    np.testing.assert_allclose(bridge.compressed_imgmsg_to_cv2(preview, 'bgr8'), data, atol=4)

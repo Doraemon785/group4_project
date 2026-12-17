@@ -15,6 +15,7 @@ from launch.conditions import IfCondition
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 from tony_slam_arm.description import ARM_JOINTS
+from tony_slam_arm.course_view import write_course_view
 from tony_slam_arm.geometry import CollisionModel,chassis_footprint
 from tony_slam_arm.dependencies import course_tf_environment
 from tony_slam_arm.real_course import CAMERA_REMAPS, SIM_GIMBAL_CAMERA_REMAPS, stack, system_time
@@ -33,14 +34,8 @@ def setup(context):
         if legacy or domain != 129:
             raise ValueError('Real course uses three-obstacle topology and domain 129')
         if not IfCondition(LaunchConfiguration('managed_child')).evaluate(context) and keepout:
-            return [SetEnvironmentVariable('ROS_DOMAIN_ID', str(domain)),
-                    SetEnvironmentVariable('ROS_LOCALHOST_ONLY', '0'),
-                    Node(package='tony_slam', executable='traffic_session_manager.py',
-                         parameters=[dict(real=True, topology=True, full_course=True, enable_motion=motion,
-                                          gui=IfCondition(LaunchConfiguration('gui')).evaluate(context),
-                                          rviz=IfCondition(LaunchConfiguration('rviz')).evaluate(context),
-                                          map_view=IfCondition(LaunchConfiguration('map_view')).evaluate(context))],
-                         output='screen', sigterm_timeout='18', sigkill_timeout='20')]
+            raise RuntimeError('真机完整课程由车端服务管理。请运行 bash scripts/start_real_course.sh，'
+                               '仅打开工作站界面请加 --view-only。')
     elif domain not in (205,206):
         raise ValueError('Full course is isolated to local domains 205/206')
     p=yaml.safe_load((share/'config/nav2_slam.yaml').read_text())
@@ -200,59 +195,9 @@ def setup(context):
             request.set('exact_goal', 'true')
         tree.write(pickup_handoff_bt, encoding='unicode')
     nav.write_text(yaml.safe_dump(p))
-    rviz=yaml.safe_load((share/'rviz/traffic_test.rviz').read_text())
-    # This entry has one task owner. Manual point navigation remains available
-    # through slam_navigation.launch.py, rather than submitting competing goals.
-    rviz['Visualization Manager']['Tools']=[tool for tool in rviz['Visualization Manager']['Tools']
-        if tool['Class'] not in ('rviz_default_plugins/PublishPoint','nav2_rviz_plugins/GoalTool')]
-    rviz['Panels']=[panel for panel in rviz['Panels']
-        if panel['Class']!='nav2_rviz_plugins/Navigation 2']
-    displays=rviz['Visualization Manager']['Displays']
-    for display in displays:
-        if display.get('Name')=='Front Camera':display['Topic']['Value']='/perception/markers/image' if real else '/course/perception/image'
-        if display.get('Name')=='Projected robot footprint':display['Topic']['Value']='/course/footprint_stamped'
-    displays.append({'Class':'rviz_default_plugins/PointCloud2','Name':'RGB-D low obstacles',
-        'Enabled':False,'Style':'Points','Size (Pixels)':2,'Color Transformer':'AxisColor',
-        'Topic':{'Value':'/course/depth/obstacles','Reliability Policy':'Reliable','Durability Policy':'Volatile','Depth':2}})
-    if not legacy:
-        arm_view = yaml.safe_load((share/'rviz/arm_moveit.rviz').read_text())
-        planning_display = next(d for d in arm_view['Visualization Manager']['Displays']
-                                if d['Class'] == 'moveit_rviz_plugin/MotionPlanning')
-        if real:
-            planning_display['Class'] = 'tony_slam/CourseMotionPlanning'
-        scaling = cfg['manipulation']['velocity_scaling']
-        planning_display.update(Velocity_Scaling_Factor=scaling, Acceleration_Scaling_Factor=scaling)
-        displays.append(planning_display)
-        rviz['Visualization Manager']['Tools'].append({'Class': 'rviz_default_plugins/Interact'})
-        if real and motion:
-            rviz['Panels'].append({'Class': 'tony_slam/ArmDirectSlider', 'Name': '机械臂调试'})
-        displays.append({'Class': 'rviz_default_plugins/Image', 'Name': 'Station square',
-                         'Enabled': False, 'Topic': {'Value': '/course/perception/image',
-                                                      'Reliability Policy': 'Best Effort'}})
-        displays.append({'Class': 'rviz_default_plugins/Image', 'Name': 'Pickup Camera',
-                         'Enabled': True, 'Topic': {'Value': '/course/grasp/image',
-                                                     'Reliability Policy': 'Best Effort'}})
-        if real:
-            displays.append({'Class': 'rviz_default_plugins/Image', 'Name': 'Bowl Detection',
-                             'Enabled': True, 'Topic': {'Value': '/course/bowl/image',
-                                                        'Reliability Policy': 'Best Effort'}})
-        displays.append({'Class':'rviz_default_plugins/MarkerArray','Name':'Field targets',
-                         'Enabled':True,'Topic':{'Value':'/course/field_targets',
-                                                 'Durability Policy':'Transient Local'}})
-    if real:
-        rviz['Visualization Manager']['Tools'] = [t for t in rviz['Visualization Manager']['Tools']
-                                                   if not t['Class'].startswith('tony_slam/')]
-    if fixed_field:
-        rviz['Visualization Manager']['Tools'].append({'Class': 'rviz_default_plugins/SetInitialPose',
-                                                       'Topic': {'Value': '/initialpose'}})
-        fixed_view = yaml.safe_load((share/'rviz/real_field.rviz').read_text())
-        displays[1:1] = fixed_view['Visualization Manager']['Displays']
-    if keepout:
-        displays.append({'Class': 'rviz_default_plugins/Map', 'Name': 'Global Bowl Keepout',
-                         'Enabled': True, 'Alpha': .45, 'Color Scheme': 'costmap',
-                         'Topic': {'Value': '/course/keepout/global/mask',
-                                   'Durability Policy': 'Transient Local'}})
-    rviz_file=root/'full_course.rviz';rviz_file.write_text(yaml.safe_dump(rviz))
+    rviz_file = write_course_view(share, root, cfg, real=real, motion=motion, legacy=legacy,
+                                  fixed_field=fixed_field, keepout=keepout) if IfCondition(
+        LaunchConfiguration('rviz')).evaluate(context) else ''
     args={k:LaunchConfiguration(k) for k in ['gui','rviz','map_view','scene_scale_x','scene_scale_y','gazebo_master_uri','robot_x','robot_y','robot_yaw']}
     args.update(mobile_arm='true',traffic_test='true',initial_stop='false',nav2_params=str(nav),
                 rviz_config=str(rviz_file),use_surveyed_field=str(fixed_field).lower(),world=str(share/'gazebo/course_world.sdf') if legacy else '',
